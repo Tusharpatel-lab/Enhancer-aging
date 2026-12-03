@@ -1,0 +1,3299 @@
+---
+title: "Enhancer-aging"
+author: "Tushar patel (tushar.patel@leibniz-fli.de; tusharpatel51099@gmail.com)"
+date: "2026-11-04"
+output: html_document
+---
+
+> R-version: 4.4.0
+
+```{r setup, include=FALSE}
+
+# Loading the required libraries
+library(GenomicRanges)
+library(DESeq2)
+library(apeglm)
+library(ggplot2)
+library(pheatmap)
+library(ggsci)
+library(viridis)
+library(ggrepel)
+library(RColorBrewer)
+library(stringr)
+library(plyr)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(tibble)
+library(circlize)
+library(ComplexHeatmap)
+library(knitr)
+library(ggpubr)
+library(Rtsne)
+library(ChIPseeker)
+library(EnhancedVolcano)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(ensembldb)
+library(clusterProfiler)
+library(limma)
+library(mgcv)
+library(ggridges)
+library(paletteer) 
+library(data.table)
+library(biomaRt)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(BSgenome.Hsapiens.UCSC.hg38)
+library(ggrastr)
+library(cowplot)
+library(VennDiagram)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(reshape2)
+library(ggplot2)
+library(regioneR)
+library(UpSetR)
+library(glmnet)
+library(caret)
+library(ape)
+library(RColorBrewer)
+library(qqman)
+library(ggwordcloud)
+library(tidytext)
+library(gghalves)
+library(Rsubread)
+library(Biostrings)
+library(ggseqlogo)
+library(xgboost)
+library(rtracklayer)
+
+```
+
+## Curating the metadata
+
+Plotting the metadata distributions, for the raw ENCODE collected cohort, and after the filtering. 
+
+```{r Metadata, fig.width=10, fig.height=8}
+
+# Loading the Histone wise metadata from ENCODE
+H3K27ac <- read.csv("./data/H3K27ac.tsv", sep = "\t", skip = 1)
+H3K4me1 <- read.csv("./data/H3K4me1.tsv", sep = "\t", skip = 1)
+H3K4me3 <- read.csv("./data/H3K4me3.tsv", sep = "\t", skip = 1)
+
+# Subsetting for required column columns
+H3K27ac <- H3K27ac[, c("Biosample.accession", "Biosample.age", "Biosample.term.name", "Biosample.summary")]
+H3K27ac <- H3K27ac %>%  mutate(sex = str_extract(str_to_lower(Biosample.summary), "\\b(female|male)\\b")) %>% dplyr::select(-Biosample.summary)
+H3K4me1 <- H3K4me1[, c("Biosample.accession", "Biosample.age", "Biosample.term.name", "Biosample.summary")]
+H3K4me1 <- H3K4me1 %>%  mutate(sex = str_extract(str_to_lower(Biosample.summary), "\\b(female|male)\\b")) %>% dplyr::select(-Biosample.summary)
+H3K4me3 <- H3K4me3[, c("Biosample.accession", "Biosample.age", "Biosample.term.name", "Biosample.summary")]
+H3K4me3 <- H3K4me3 %>%  mutate(sex = str_extract(str_to_lower(Biosample.summary), "\\b(female|male)\\b")) %>% dplyr::select(-Biosample.summary)
+
+# Combining by same Biosample.accessions
+metadata <- Reduce(function(a, b) merge(a, b, by = "Biosample.accession"), list(H3K27ac = H3K27ac, H3K4me1 = H3K4me1, H3K4me3 = H3K4me3))
+metadata <- metadata[, c(1:4)]
+colnames(metadata) <- c("ID", "Age", "Tissue", "Gender")
+
+# Curating the Age, Sample, and Tissue columns in the right structure
+metadata$ID <- sub(",.*", "", metadata$ID)
+# Age
+num  <- as.numeric(str_extract(metadata$Age, "[0-9.]+"))
+unit <- str_extract(str_to_lower(metadata$Age), "year|month|week|day|hour")
+per_year <- c(year = 1, month = 12, week = 365.25 / 7, day = 365.25, hour = 365.25 * 24)
+metadata$Age <- round(num / per_year[unit], 3)
+# samples
+IDtoBAMs <- read.csv("./data/Biosample_to_bamID.csv")
+id_order <- IDtoBAMs[IDtoBAMs$ID != "", ]$ID
+metadata <- metadata[order(match(metadata$ID, id_order)), ]
+metadata$sample <- paste0("sample_", seq(1, 661, by = 4))
+#tissue
+metadata <- metadata %>%
+  mutate(Tissue = case_when(
+    str_detect(Tissue, regex("hippocampus", ignore_case = TRUE))                        ~ "hippocampus",
+    str_detect(Tissue, regex("gyrus|caudate|cortex|temporal lobe", ignore_case = TRUE)) ~ "brain",
+    str_detect(Tissue, regex("chorion", ignore_case = TRUE))                            ~ "chorion",
+    str_detect(Tissue, regex("placenta", ignore_case = TRUE))                           ~ "placenta",
+    str_detect(Tissue, regex("esophag", ignore_case = TRUE))                            ~ "esophagus",
+    str_detect(Tissue, regex("muscle|gastrocnemius", ignore_case = TRUE))               ~ "muscle",
+    str_detect(Tissue, regex("intestine", ignore_case = TRUE))                          ~ "intestine",
+    str_detect(Tissue, regex("colon", ignore_case = TRUE))                              ~ "colon",
+    str_detect(Tissue, regex("heart|cardiac|atrium", ignore_case = TRUE))               ~ "heart",
+    str_detect(Tissue, regex("lung", ignore_case = TRUE))                               ~ "lung",
+    str_detect(Tissue, regex("liver", ignore_case = TRUE))                              ~ "liver",
+    str_detect(Tissue, regex("pancreas", ignore_case = TRUE))                           ~ "pancreas",
+    str_detect(Tissue, regex("aorta", ignore_case = TRUE))                              ~ "aorta",
+    str_detect(Tissue, regex("skin", ignore_case = TRUE))                               ~ "skin",
+    str_detect(Tissue, regex("adipose", ignore_case = TRUE))                            ~ "adipose tissue",
+    TRUE ~ str_to_lower(Tissue)))
+
+# Writing the metadata
+# write.csv(metadata, "./data/sample_metadata.csv")
+
+head(metadata)
+
+#-------------------------------------------------------------------------------
+
+#plotting the complete sample distribution
+
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+# Base scatter plot
+plt_main <- ggplot(meta.enh, aes(x = Age, y = Tissue, color = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = c("female" = "#c90076", "male" = "#2986cc")) +
+  theme_minimal(base_size = 13) +
+  theme(axis.title = element_text(size = 13),
+    plot.title = element_text(size = 0)) +
+  labs(x = "Age",
+    y = "Tissue",
+    title = "",
+    color = "Sex")
+
+# === Top histogram (gray, compressed, no gridlines) ===
+plt_top <- ggplot(meta.enh, aes(x = Age)) +
+  geom_histogram(bins = 30, fill = "gray60", color = "gray30") +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid = element_blank(),
+    axis.title.x = element_blank(),
+    axis.text.x  = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.y = element_blank(),
+    legend.position = "none", plot.margin = margin(t = 10, r = 0, b = 0, l = 0))
+
+# Combine top histogram and main scatter vertically
+plt <- plot_grid(plt_top, plt_main, ncol = 1, align = "v", rel_heights = c(0.2, 1))
+
+print(plt)
+
+#archiving
+write.csv(meta.enh, "./Data/Supp_1.csv")
+ggsave(filename = "./Figure/Supp_1.png", plot = plt, width = 10, height = 8)
+
+#-------------------------------------------------------------------------------
+
+#plotting the filtered sample distribution - also the same for differential analysis
+
+meta.enh_without <- meta.enh[!grepl("brain|hippocampus|placenta|chorion|amnion|thymus|vagina|urinary bladder|testis|skin|prostate gland|parathyroid adenoma|ovary|duodenal mucosa|adipose tissue|breast epithelium", meta.enh$Tissue, ignore.case = TRUE), ]
+
+# ---- Right bar plot: counts per Tissue ----
+tissue_counts <- meta.enh_without %>% dplyr::count(Tissue)
+
+plt_right <- ggplot(tissue_counts, aes(x = n, y = Tissue)) +
+  geom_col(fill = "gray60", color = NA) +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text.y  = element_blank(),
+    axis.ticks.y = element_blank(),
+    plot.margin = margin(t = 0, r = 0, b = 0, l = 0)) + labs(x = "N")
+
+# ---- Main scatter plot ----
+plt_main <- ggplot(meta.enh_without, aes(x = Age, y = Tissue)) +
+  geom_point(size = 5, alpha = 0.6, shape = 16, stroke = 0) +
+  theme_minimal() +
+  theme(axis.title = element_text(size = 17), axis.text = element_text(size = 15),
+    plot.title = element_text(size = 0),
+    plot.margin = margin(t = 0, r = 0, b = 0, l = 0)) + labs(x = "Age", y = "Tissue", title = "")
+
+# ---- Top histogram directly above scatter ----
+plt_top_hist <- ggplot(meta.enh_without, aes(x = Age)) +
+  geom_histogram(bins = 30, fill = "gray60", color = NA) +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid = element_blank(),
+    axis.title.x = element_blank(),
+    axis.text.x  = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.y = element_blank(),
+    legend.position = "none",  plot.margin = margin(t = 0, r = 0, b = 0, l = 80))
+
+empty_plot <- ggplot() + 
+  theme_void() +
+  theme(plot.background = element_rect(fill = "white", color = NA))
+
+# ---- Combine main scatter + right bar ----
+plt_bottom <- plot_grid(plt_main,
+  plt_right,
+  ncol = 2,
+  align = "h",
+  axis = "tb",
+  rel_widths = c(1, 0.25))
+
+plt_top <- plot_grid(plt_top_hist,
+  empty_plot,
+  ncol = 2,
+  rel_widths = c(1, 0.25))
+
+# ---- Final layout: top histogram just above bottom plot ----
+plt <- plot_grid(plt_top,
+  plt_bottom,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(0.25, 1))
+
+print(plt)
+
+#archiving
+write.csv(meta.enh_without, "./Data/3A.csv")
+ggsave(filename = "./Figure/3A.png", plot = plt, width = 10, height = 8)
+
+```
+
+## Running CRUP over BAMs, to sample wise enhancer activity table for analysis
+
+- Filter the regions which are open in any samples with enhancer probability \>0.9 (remove sparsity).
+- Extend the enhancers to neighboring bins. Make a consensus sequence of extended enhancers and then average out the enhancer scores for the neighboring bins.
+
+NOTE: The BAMs, Normalized_CRUP_ENCODE.rds, Predicted_CRUP_ENCODE.rds, feature_matrix_ENCODE.rds are not physically copied in the ./data/
+
+```{r CRUP, eval = FALSE}
+
+# The ordered BAM files
+data <- read.csv("./data/Biosample_to_bamID.csv")
+
+# Appending the BAM location string in a list
+string <- "./data/%s.bam"
+num_row <- nrow(data)
+str <- character(num_row)
+for (i in 1:num_row){str[i] <- sprintf(string, data$BamFile[i])}
+
+# storing the CRUP function processed data
+prediction <- list()
+normalized <- list()
+
+# Iterating over all samples
+for (i in seq(1,nrow(data), by = 4)){
+
+  files <- c(str[i],
+           str[i+1],
+           str[i+2])
+  inputs <- c(str[i+3])
+
+  metaData <- data.frame(HM = rep(c("H3K4me1","H3K4me3", "H3K27ac"),1),
+                           condition = rep(c(1),3),
+                           replicate = c(1,1,1),
+                           bamFile = files, inputFile = inputs)
+  
+  normalized[[i]] <- crupR::normalize(metaData = metaData, condition = 1, replicate = 1, genome = "hg38", 
+                               sequencing = "single")
+  
+  prediction[[i]] <- crupR::getEnhancers(data = normalized[[i]])
+
+}
+
+# Saving
+saveRDS(normalized, file="./data/Normalized_CRUP_ENCODE.rds")
+saveRDS(prediction, file="./data/Predicted_CRUP_ENCODE.rds")
+
+#-------------------------------------------------------------------------------
+
+# Creating a sample wise feature matrix from the rds object
+
+prediction <- readRDS("./data/Predicted_CRUP_ENCODE.rds")
+
+feature_matrix <- as.data.frame(prediction[[1]])
+colnames(feature_matrix)[colnames(feature_matrix) == "prob"] <- "sample_1"
+column_names <- "sample"
+
+for (i in seq(5, nrow(data), by = 4)){
+ 
+  df1 <- as.data.frame(prediction[[i]]$prob)
+  new_column_name <- paste(column_names, i, sep = "_")
+  feature_matrix[[new_column_name]] <- df1[, 1]
+  
+}
+
+# Saving
+saveRDS(feature_matrix, file = "./data/feature_matrix_ENCODE.rds")
+
+#-------------------------------------------------------------------------------
+
+# Filtering the sparse matrix, for regions showing no activity, merging the neibhouring regions thereafter
+
+df <- readRDS("./data/feature_matrix_ENCODE.rds")
+metadata <- read.csv("./data/sample_metadata.csv")
+
+df <- df[, c("seqnames", "start", "end", "width", "strand", metadata$sample)]
+
+#filters the rows of the data frame to keep only those rows where at least one of the columns with names starting with "sample_" has a value greater than 0.9
+filtered_df <- df %>% filter_at(vars(starts_with("sample_")), any_vars(. > 0.9))
+
+#extend the genomic bins to neighboring regions
+genomic_bins <- GRanges(seqnames = filtered_df$seqnames, ranges = IRanges(start = filtered_df$start, end = filtered_df$end))
+merged_gr <- GenomicRanges::reduce(genomic_bins)
+
+# Create GRanges object for the features
+features_gr <- GRanges(
+  seqnames = filtered_df$seqnames,
+  ranges = IRanges(start = filtered_df$start, end = filtered_df$end))
+
+# Find overlaps with the merged GRanges
+overlapping_regions <- findOverlaps(merged_gr, features_gr)
+
+# Initialize a data frame with merged_gr as the base
+final_enhancers_extended <- as.data.frame(merged_gr)
+
+# Loop through all sample columns
+sample_columns <- setdiff(colnames(filtered_df), c("seqnames", "start", "end", "width", "strand"))
+
+for (col_name in sample_columns) {
+  # Add the column as metadata to features_gr
+  mcols(features_gr)$value <- filtered_df[[col_name]]
+  
+  # Compute mean value for overlapping regions
+  mean_values <- tapply(mcols(features_gr)$value[subjectHits(overlapping_regions)], queryHits(overlapping_regions), mean)
+  
+  # Initialize a vector with NAs and fill with mean values
+  merged_values <- rep(NA, length(merged_gr))
+  merged_values[as.integer(names(mean_values))] <- mean_values
+  
+  # Add the result as a new column
+  final_enhancers_extended[[col_name]] <- merged_values
+}
+
+# Saving
+saveRDS(final_enhancers_extended, file = "./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+write.table(final_enhancers_extended[, c(1:3)], "./data/pred_enh.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+#-------------------------------------------------------------------------------
+
+# Creating a list of non-enhancers regions, which are not included above
+
+genomic_bins_non_enh <- GRanges(seqnames = df$seqnames, ranges = IRanges(start = df$start, end = df$end))
+filter_gr <- GenomicRanges::findOverlaps(genomic_bins_non_enh, genomic_bins)
+genomic_bins_non_enh <- as.data.frame(genomic_bins_non_enh[-queryHits(filter_gr)])
+
+write.table(genomic_bins_non_enh[, c(1:3)], "./data/pred_non_enh.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+```
+
+## Running CRUP over BAMs for DCM and control heart samples [J Mol Cell Cardiol. 2020 Aug:145:30-42. doi: 10.1016/j.yjmcc.2020.06.001. Epub 2020 Jun 10.]
+
+NOTE: The BAMs, heart_nonENCODE_Normalized_CRUP.rds, heart_nonENCODE_Predicted_CRUP.rds, heart_nonENCODE_feature_matrix.rds are not physically copied in the ./data/
+
+```{r DCM-cohort, eval = FALSE}
+
+#Predicting for heart failure and control samples from Liu C-F et. al 2020
+
+data <- read.table("./data/nonENCODE_bams_training.txt")
+string <- "./data/%s.bam"
+num_row <- nrow(data)
+
+str <- character(num_row)
+for (i in 1:num_row){str[i] <- sprintf(string, data$V1[i])}
+print(str)
+
+prediction <- list()
+normalized <- list()
+
+for (i in seq(1,nrow(data), by = 4)){
+
+  files <- c(str[i],
+           str[i+1],
+           str[i+2])
+  inputs <- c(str[i+3])
+
+  metaData <- data.frame(HM = rep(c("H3K4me1","H3K4me3", "H3K27ac"),1),
+                           condition = rep(c(1),3),
+                           replicate = c(1,1,1),
+                           bamFile = files, inputFile = inputs)
+  
+  normalized[[i]] <- crupR::normalize(metaData = metaData, condition = 1, replicate = 1, genome = "hg38", 
+                               sequencing = "single")
+  
+  prediction[[i]] <- crupR::getEnhancers(data = normalized[[i]])
+
+}
+
+saveRDS(normalized, file="./data/heart_nonENCODE_Normalized_CRUP.rds")
+saveRDS(prediction, file="./data/heart_nonENCODE_Predicted_CRUP.rds")
+
+feature_matrix <- as.data.frame(prediction[[1]])
+colnames(feature_matrix)[colnames(feature_matrix) == "prob"] <- "sample_1"
+column_names <- "sample"
+
+for (i in seq(5, nrow(data), by = 4)){
+ 
+  df1 <- as.data.frame(prediction[[i]]$prob)
+  new_column_name <- paste(column_names, i, sep = "_")
+  feature_matrix[[new_column_name]] <- df1[, 1]
+  
+}
+
+saveRDS(feature_matrix, file = "./data/heart_nonENCODE_feature_matrix.rds")
+
+#-------------------------------------------------------------------------------
+
+# Looking for enhancer activity in this data set as reference enhancer regions
+
+HF_gr <- readRDS("./data/heart_nonENCODE_feature_matrix.rds")
+
+target_column <- grep("sample_", colnames(HF_gr), value = TRUE)[1]
+features_gr <- GRanges(seqnames = HF_gr$seqnames,
+  ranges = IRanges(start = HF_gr$start, end = HF_gr$end),
+  value = HF_gr[, target_column])
+
+# Filtering pre-filtered enhancer regions 
+merged_gr <- read.table("./data/pred_enh.bed")
+merged_gr <- GRanges(seqnames = merged_gr$V1, ranges = IRanges(start = merged_gr$V2, end = merged_gr$V3))
+
+overlapping_regions <- findOverlaps(merged_gr, features_gr)
+
+mean_values <- tapply(features_gr$value[subjectHits(overlapping_regions)], queryHits(overlapping_regions), mean)
+
+final_enhancers_extended_valid <- cbind(as.data.frame(merged_gr), mean_values)
+
+first_column <- 7
+last_column <- ncol(HF_gr)
+
+for (i in first_column:last_column){
+  
+  features_gr <- GRanges(
+    seqnames = HF_gr$seqnames,
+    ranges = IRanges(start = HF_gr$start, end = HF_gr$end),
+    value = HF_gr[, i])
+  
+  overlapping_regions <- findOverlaps(merged_gr, features_gr)
+  mean_values <- tapply(features_gr$value[subjectHits(overlapping_regions)], queryHits(overlapping_regions), mean)
+  final_enhancers_extended_valid <- cbind(final_enhancers_extended_valid, as.data.frame(mean_values))
+}
+
+column_headers <- colnames(HF_gr)
+colnames(final_enhancers_extended_valid) <- column_headers
+
+saveRDS(final_enhancers_extended_valid, file = "./data/heart_nonENCODE_enhancers_extended_filtered_matrix.rds")
+
+```
+
+## Filter the enhancer reference sets by ATAC open region annotations (cPeaks)
+
+cPeaks are consensus ATAC regions from [https://www.biorxiv.org/content/10.1101/2023.05.30.542889v2]
+
+```{r cPeaks-filter-plot, fig.width=8, fig.height=6}
+
+# Filtering for the regions predicted enhancers from histone based CRUP calling and present in cPeaks
+
+enh <- read.table("./data/pred_enh.bed")
+enh_gr <- GRanges(seqnames = enh$V1, ranges = IRanges(start = enh$V2, end = enh$V3))
+
+cPeaks <- fread("./data/sorted_cPeaks.bed")
+cPeaks_gr <- GRanges(seqnames = cPeaks$V1,
+  ranges = IRanges(start = cPeaks$V2, end = cPeaks$V3), state_type = cPeaks$V4)
+
+intersected <- findOverlaps(cPeaks_gr, enh_gr, select = "first")
+intersected <- unique(sort(na.omit(intersected)))
+enh_filtered <- enh[intersected, ]
+
+head(enh_filtered)
+
+# Saving the regions
+# write.table(enh_filtered, "./data/filtered_pred_enh.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+#-------------------------------------------------------------------------------
+
+# Plot the overlap before cPeaks filter 
+
+# Read cPeaks
+cPeaks <- fread("./data/sorted_cPeaks.bed")
+cPeaks_gr <- GRanges(seqnames = cPeaks$V1,
+  ranges   = IRanges(start = cPeaks$V2, end = cPeaks$V3),
+  state_type = cPeaks$V4)
+
+# Read enhancer regions
+enhancers <- read.table("./data/pred_enh.bed")
+enh_gr <- GRanges(seqnames = enhancers$V1,
+  ranges   = IRanges(start = enhancers$V2, end = enhancers$V3))
+
+# Overlap
+hits <- findOverlaps(cPeaks_gr, enh_gr)
+
+# UNIQUE counts (this is the important part)
+overlap_cPeaks     <- unique(queryHits(hits))     # cPeaks with ≥1 overlap
+overlap_enhancers  <- unique(subjectHits(hits))   # enhancers with ≥1 overlap
+
+shared <- length(overlap_enhancers)  # OR use length(overlap_cPeaks); both represent overlap set size
+
+# Totals
+total_enhancers <- length(enh_gr)
+total_cPeaks    <- length(cPeaks_gr)
+
+# Non-overlapping
+only_enhancers <- total_enhancers - length(overlap_enhancers)
+only_cPeaks    <- total_cPeaks    - length(overlap_cPeaks)
+
+# Draw Venn
+venn.plot <- draw.pairwise.venn(
+  area1      = total_enhancers,
+  area2      = total_cPeaks,
+  cross.area = shared,
+  category   = c("CRUP_enhancers", "cPeaks"),
+  fill       = c("#66c2a5", "#fc8d62"),
+  alpha      = 0.6,
+  cex        = 1.2,
+  cat.cex    = 1.3,
+  cat.pos    = c(-20, 20),
+  cat.dist   = c(0.05, 0.05),
+  main       = "Overlap")
+
+grid.draw(venn.plot)
+
+#archiving
+write.csv(as.data.frame(cbind(Annotation = c("CRUP_enhancers", "cPeaks", "Shared"), Number = c(total_enhancers, total_cPeaks, shared))), "./Data/Supp_3_2.csv")
+png("./Figure/Supp_3_2.png", width = 8, height = 6, units = "in", res = 300)
+grid.draw(venn.plot)
+dev.off()
+
+```
+
+## Cross-verifying the enhancers - chromHMM
+
+First, by chromHMM annotations (Vu, H., Ernst, J. et. al 2022; https://public.hoffman2.idre.ucla.edu/ernst/2K9RS/full_stack/full_stack_annotation_public_release/hg38/)
+
+```{r chromHMM, fig.width=10, fig.height=6}
+
+# Loading enhancer regions
+enhancers <- read.table("./data/filtered_pred_enh.bed")
+enh_gr <- GRanges(seqnames = enhancers$V1,
+  ranges = IRanges(start = enhancers$V2, end = enhancers$V3))
+
+# Loading chromHMM annotations
+chrom.hmm.gr <- readRDS("./data/chrom.hmm.gr.rds")
+
+intersected <- findOverlaps(enh_gr, chrom.hmm.gr)
+intersected <- chrom.hmm.gr[subjectHits(intersected)]
+intersected <- as.data.frame(intersected)
+
+chrom.hmm.freq <- intersected %>% group_by(state_type) %>% dplyr::summarise(freq = n())
+
+custom_colors <- c("Acet" = "#F0EEDC",  
+  "BivProm" = "#C3A9C8", 
+  "DNase"  = "#F5F5C0",  
+  "EnhA"   = "#D4A87A",  
+  "EnhWk"  = "#E0DA7B",  
+  "TxEnh"  = "#B8C76A",  
+  "HET"    = "#89AFC3", 
+  "Prom"   = "#D8623C", 
+  "TSS"    = "#C43C3C",  
+  "Tx"     = "#5A734F",  
+  "TxEx"   = "#93B15F",  
+  "TxWk"   = "#719A53",  
+  "Quies"  = "#D4D4D4", 
+  "GapArtf" = "#DDDDDD", 
+  "ReprPC" = "grey60",   
+  "znf"    = "#82B2A2")
+
+# Plotting
+
+plt <- ggplot(chrom.hmm.freq, aes(x = reorder(state_type, -freq), y = freq, fill = state_type)) +
+  geom_bar(stat = "identity") +
+  geom_text(aes(label = paste0(round(freq / sum(freq) * 100, 1), "%")),
+            vjust = -0.5, size = 3.5) +   # <-- Add labels above bars
+  scale_fill_manual(values = custom_colors) +
+  xlab("ChromHMM state") +
+  ylab("Frequency") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+#archiving
+write.csv(chrom.hmm.freq, "./Data/Supp_3_1.csv")
+ggsave(filename = "./Figure/Supp_3_1.png", plot = plt, width = 10, height = 6)
+
+```
+
+## Cross-verifying the enhancers - EP300 binding at predicted enhancers vs non-predicted enhancers
+
+Fraction of regions overlapping an EP300 binding site at that bin (Zheng R. et. al 2018; http://dc2.cistrome.org/genome_browser/bed/_peaks.bed)
+
+```{bash ep300-pipeline, eval = FALSE}
+
+set -euo pipefail
+export LC_ALL=C
+
+d=./data/EP300
+
+# 1. Merge TF ChIP BEDs (must block until finished)
+bash ./Helper_scripts/merge_TFchip_bed_EP300.sh
+
+# 2. Binary bigWig of EP300-bound regions
+awk 'NR==FNR {ok[$1]; next} $1 in ok' ./data/GRCh38.fa.sizes "$d/EP300.bed" \
+  | sort -k1,1 -k2,2n \
+  | bedtools merge -i - \
+  | awk 'BEGIN{OFS="\t"} {print $1, $2, $3, 1}' > "$d/EP300.binary.bedgraph"
+bedGraphToBigWig "$d/EP300.binary.bedgraph" ./data/GRCh38.fa.sizes "$d/EP300.bw"
+
+# 3. Signal matrix (±5 kb)
+computeMatrix scale-regions \
+  -S "$d/EP300.bw" \
+  -R ./data/filtered_pred_enh.bed ./data/pred_non_enh.bed \
+  -a 5000 -b 5000 --binSize 100 \
+  --missingDataAsZero \
+  --numberOfProcessors max/2 \
+  -o ./data/EP300_5kb_background.gz
+
+# 4. Plot
+plotProfile -m ./data/EP300_5kb_background.gz \
+  -o ./Figure/Supp_2_1.png \
+  --regionsLabel Enhancers Non-enhancers \
+  --averageType mean --plotType lines --dpi 150 \
+  --startLabel ES --endLabel EE
+  
+#archiving
+cp ./data/EP300_5kb_background.gz ./Data/Supp_2_1.gz
+
+```
+
+EP300 peak occupancy at predicted enhancers vs. non-enhancers (±5 kb)
+
+```{r ep300-profile, out.width = "70%"}
+knitr::include_graphics("./Figure/Supp_2_1.png")
+```
+
+## Cross-verifying the enhancers -  FANTOM enhancers at predicted enhancers vs non-predicted enhancers
+
+FANTOM5 human enhancer dataset from https://doi.org/10.5281/zenodo.556775 (Dalby M et. al 2017)
+
+```{bash fantom-pipeline, eval = FALSE}
+
+set -euo pipefail
+export LC_ALL=C   # bedGraphToBigWig needs C-locale sort order
+
+# 1. Binary bigWig of FANTOM5 enhancers (keep only chroms in the sizes file)
+cut -f1-3 ./data/F5.hg38.enhancers.bed \
+  | awk 'NR==FNR {ok[$1]; next} $1 in ok' ./data/GRCh38.fa.sizes - \
+  | sort -k1,1 -k2,2n \
+  | bedtools merge -i - \
+  | awk 'BEGIN{OFS="\t"} {print $1, $2, $3, 1}' > ./data/FANTOM.binary.bedgraph
+bedGraphToBigWig ./data/FANTOM.binary.bedgraph ./data/GRCh38.fa.sizes ./data/FANTOM.bw
+
+# 2. Signal matrix (±5 kb)
+computeMatrix scale-regions \
+  -S ./data/FANTOM.bw \
+  -R ./data/filtered_pred_enh.bed ./data/pred_non_enh.bed \
+  -a 5000 -b 5000 --binSize 100 \
+  --missingDataAsZero \
+  --numberOfProcessors max/2 \
+  -o ./data/FANTOM_5kb_background.gz
+
+# 3. Plot (PNG so it can be embedded in HTML output)
+plotProfile -m ./data/FANTOM_5kb_background.gz \
+  -o ./Figure/Supp_2_2.png \
+  --regionsLabel Enhancers Non-enhancers \
+  --averageType mean --plotType lines --dpi 150 \
+  --startLabel ES --endLabel EE
+
+#archiving
+cp ./data/FANTOM_5kb_background.gz ./Data/Supp_2_2.gz
+
+```
+
+The y-axis represents the mean binary FANTOM enhancer coverage across regions, corresponding to the fraction of regions overlapping a FANTOM enhancer at each position.
+
+```{r fantom-profile, out.width = "70%"}
+knitr::include_graphics("./Figure/Supp_2_2.png")
+```
+
+## Cross-verifying the enhancers - Finding enrichment around TSS for predicted enhancers vs non-predicted enhancers
+
+```{r tss-pipeline, eval = FALSE}
+
+# Get the TSS genomic coordinate from ensembl 
+
+ensembl <- useMart(biomart = "ensembl", dataset = "hsapiens_gene_ensembl")
+tss_raw <- getBM(attributes = c("chromosome_name", "transcription_start_site","strand","ensembl_gene_id","hgnc_symbol"), mart = ensembl)
+tss_raw <- tss_raw %>% filter(chromosome_name %in% c(1:22, "X", "Y"))
+tss_bed <- tss_raw %>% mutate(chr = paste0("chr", chromosome_name),
+    start = transcription_start_site - 1,
+    end   = transcription_start_site) %>%
+  select(chr, start, end) %>%  filter(start >= 0)
+
+write.table(tss_bed, file = "./data/TSS.bedgraph", sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+
+system(sort -k1,1 -k2,2n ./data/TSS.bedgraph > ./data/sorted_TSS.bedgraph)
+
+```
+
+```{bash tss-pipeline_2, eval = FALSE}
+
+set -euo pipefail
+export LC_ALL=C   # bedGraphToBigWig needs C-locale sort order
+
+# 1. Binary bigWig of TSS positions (keep only chroms in the sizes file)
+awk 'NR==FNR {ok[$1]; next} $1 in ok' ./data/GRCh38.fa.sizes ./data/TSS.bedgraph \
+  | sort -k1,1 -k2,2n \
+  | bedtools merge -i - \
+  | awk 'BEGIN{OFS="\t"} {print $1, $2, $3, 1}' > ./data/TSS.binary.bedgraph
+bedGraphToBigWig ./data/TSS.binary.bedgraph ./data/GRCh38.fa.sizes ./data/TSS.bw
+
+# 2. Signal matrix (±5 kb around the region center)
+computeMatrix reference-point \
+  --referencePoint center \
+  -S ./data/TSS.bw \
+  -R ./data/filtered_pred_enh.bed ./data/pred_non_enh.bed \
+  -a 5000 -b 5000 --binSize 100 \
+  --missingDataAsZero \
+  --numberOfProcessors max/2 \
+  -o ./data/TSS_5kb_background.gz
+
+# 3. Plot
+plotProfile -m ./data/TSS_5kb_background.gz \
+  -o ./Figure/Supp_2_3.png \
+  --regionsLabel Enhancers Non-enhancers \
+  --refPointLabel "Centre" \
+  --averageType mean --plotType lines --dpi 150
+
+#archiving
+cp ./data/TSS_5kb_background.gz ./Data/Supp_2_3.gz
+  
+```
+
+TSS occupancy around predicted enhancers vs. non-enhancers (±5 kb)
+
+```{r tss-profile, out.width = "70%"}
+knitr::include_graphics("./Figure/Supp_2_3.png")
+```
+
+## The unsupervised enhancer activity analyses
+
+Hierarchical agglomerative clustering on enhancer activity, and the PCA on all 166 samples
+
+```{r unsupervised-analysis, fig.width=16, fig.height=12}
+
+#the cPeaks enhancer filter
+enh_fil <- read.table("./data/filtered_pred_enh.bed")
+enh_fil <- enh_fil %>%  mutate(fil_enh = paste0(V1, ":", V2, "-", V3))
+
+#loading dataset
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+#sample and feature filtering
+enhancers <- enhancers[enh_fil$fil_enh, meta.enh$sample, drop = FALSE]
+
+#-------------------------------------------------------------------------------
+
+#hierarchical agglomerative clustering
+mat <- as.data.frame(enhancers)
+
+# # 1 - r converts similarity → dissimilarity
+# d <- as.dist(1 - cor(mat, method = "spearman", use = "pairwise.complete.obs"))
+# saveRDS(d, "./data/distance_mat.rds")
+d <- readRDS("./data/distance_mat.rds")
+
+# agglomerative hierarchical clustering
+hc <- hclust(d, method = "ward.D2")
+# Convert to phylogenetic tree for circular plotting
+tr <- as.phylo(hc)
+## color each tip by its actual tissue (name-matched, not cluster-index-matched)
+tissue_colors <- paletteer_d("ggsci::default_igv")[1:length(unique(meta.enh$Tissue))]
+names(tissue_colors) <- unique(meta.enh$Tissue)
+tip_cols <- tissue_colors[meta.enh$Tissue]
+
+## collapse repeated tissue labels among adjacent tips
+ord   <- hc$order                              # tip order as actually drawn
+tiss  <- meta.enh$Tissue[ord]
+first <- c(TRUE, tiss[-1] != head(tiss, -1))    # TRUE only at the start of each run
+tissue_labels      <- character(length(ord))
+tissue_labels[ord] <- ifelse(first, as.character(tiss), "")
+
+## color mapping for age, extra breakpoints for more contrast near the top
+rng     <- range(meta.enh$Age, na.rm = TRUE)
+brks    <- rng[1] + diff(rng) * c(0, .5, .75, .9, 1)
+col_fun <- colorRamp2(brks, c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D"))
+age_cols <- col_fun(meta.enh$Age)
+
+## color the terminal branches ("leaflets") by tissue
+is_tip            <- tr$edge[,2] <= Ntip(tr)
+edge_cols         <- rep("grey40", nrow(tr$edge))   # internal branches stay neutral
+edge_cols[is_tip] <- tip_cols[tr$edge[is_tip, 2]]    # tip-facing branches -> tissue color
+
+par(mar = c(2, 2, 2, 2))
+plot(tr, type = "fan", show.tip.label = FALSE, cex = 1,
+     edge.width = 1.2, edge.color = edge_cols,
+     x.lim = c(-1.9, 1.9), y.lim = c(-1.9, 1.9))
+tiplabels(text = tissue_labels, col = tip_cols, cex = 0.9, frame = "none", offset = 0.1)
+tiplabels(pch = 19, col = age_cols, cex = 1, offset = 0.4)
+
+#archiving
+# Plot circular tree (fan) and add colored tip labels
+png("./Figure/2.png", width = 14, height = 12, units = "in", res = 300)
+par(mar = c(2, 2, 2, 2))
+plot(tr, type = "fan", show.tip.label = FALSE, cex = 1,
+     edge.width = 1.2, edge.color = edge_cols,
+     x.lim = c(-1.9, 1.9), y.lim = c(-1.9, 1.9))
+tiplabels(text = tissue_labels, col = tip_cols, cex = 0.9, frame = "none", offset = 0.1)
+tiplabels(pch = 19, col = age_cols, cex = 1, offset = 0.4)
+dev.off()
+
+n_tip <- Ntip(tr)
+node_labels <- c(tr$tip.label,
+                 if (!is.null(tr$node.label)) tr$node.label
+                 else paste0("node_", (n_tip + 1):(n_tip + tr$Nnode)))
+
+#Edge table: one row per branch, with its plotted color
+edge_df <- data.frame(
+  parent       = tr$edge[, 1],
+  child        = tr$edge[, 2],
+  child_label  = node_labels[tr$edge[, 2]],
+  is_tip       = tr$edge[, 2] <= n_tip,
+  edge_length  = if (!is.null(tr$edge.length)) tr$edge.length else NA,
+  edge_color   = edge_cols)
+to_save <- merge(meta.enh, edge_df, by.y = "child_label", by.x = "sample", all.y = TRUE)
+write.csv(to_save, "./Data/2.csv")
+
+#-------------------------------------------------------------------------------
+
+#PCA on all samples
+
+mat <- as.matrix(enhancers)
+pca.res <- prcomp(t(mat), center = TRUE, scale = FALSE)
+percentVar <- round(100*pca.res$sdev^2 / sum(pca.res$sdev^2),1)
+
+pca.df <- data.frame(pca.res$x) %>% rownames_to_column("ID") %>% left_join(meta.enh, by=c("ID"="sample"))
+
+plt <- ggplot(pca.df, aes(x=PC1,y=PC2, color=Tissue))+
+  geom_point(alpha=0.7,size=7)+
+  xlab(paste0("PC1: ",percentVar[1],"% variance")) +
+  ylab(paste0("PC2: ",percentVar[2],"% variance")) +
+  geom_text_repel(aes(label = Age),
+                  size = 3) +
+  labs(title = "PCA",
+       subtitle = paste("n =", nrow(mat))) +
+  scale_color_manual(values = tissue_colors) +
+  theme_bw() +
+  theme(legend.position = "right")
+
+print(plt)
+
+#archiving
+ggsave(filename = "./Figure/Supp_4.png", plot = plt, width = 14, height = 8)
+write.csv(pca.df, "./Data/Supp_4.csv")
+
+```
+
+## Differential analysis for enhancer opening/closing (AEs) - linear model
+
+- Age-associated changes after accounting for tissue-specific baseline differences. 
+- Gender was not used as co-variate because it almost perfectly confounded with Age; most ages have only one gender, hence not identifiable.
+- Filtered for un-evenly age distributed tissues.
+
+```{r differential-analysis, fig.width=8, fig.height=6}
+
+# Linear glm modeling - global AE enhancer 
+
+#the cPeaks enhancer filter
+enh_fil <- read.table("./data/filtered_pred_enh.bed")
+enh_fil <- enh_fil %>%  mutate(fil_enh = paste0(V1, ":", V2, "-", V3))
+
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+#filtering not well age distributed tissue samples
+meta.enh_without <- meta.enh[!grepl("brain|hippocampus|placenta|chorion|amnion|thymus|vagina|urinary bladder|testis|skin|prostate gland|parathyroid adenoma|ovary|duodenal mucosa|adipose tissue|breast epithelium", meta.enh$Tissue, ignore.case = TRUE), ]
+
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+#sample and feature filtering
+enhancers <- enhancers[, meta.enh_without$sample]
+enhancers <- enhancers[enh_fil$fil_enh, , drop = FALSE]
+  
+meta.enh_without$Tissue <- factor(meta.enh_without$Tissue)
+design <- model.matrix(~ Age + Tissue, data=meta.enh_without)
+
+# fitting the linear model, and further eBayes for moderation of the standard errors towards a global value
+fit <- lmFit(as.matrix(enhancers), design)
+fit <- eBayes(fit)
+
+# getting the differential results 
+results_age <- topTable(fit, coef="Age", number=Inf, adjust.method="BH")
+
+# Add –log10(p) for plotting
+results_age$log10p <- -log10(results_age$adj.P.Val)
+
+# Volcano plot
+top_hits <- head(results_age[order(results_age$adj.P.Val), ], 10)
+
+plt <- ggplot(results_age, aes(logFC, log10p)) +
+  rasterise(geom_point(aes(color = case_when(
+      log10p >= -log10(0.05) & logFC < 0 ~ "neg",
+      log10p >= -log10(0.05) & logFC > 0 ~ "pos", TRUE ~ "ns")), alpha = 0.4), dpi = 300) +
+  rasterise(geom_point(data = top_hits, size = 2), dpi = 300) +
+  geom_text_repel(data = top_hits, aes(label = rownames(top_hits)), size = 4) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  scale_color_manual(values = c(neg = "blue", pos = "red", ns = "grey70"), guide = "none") +
+  labs(x = "Effect size (logFC per year of age)", y = "-log10(p-value)", title = "Top 20 age-associated enhancers") +
+  theme_minimal() +  theme(panel.grid = element_blank(), axis.line = element_line(), axis.title = element_text(size = 17), axis.text = element_text(size = 15))
+
+print(plt)
+
+#archiving
+ggsave("./Figure/3B.png", plot = plt, width=8, height=6)
+write.csv(results_age, "./Data/3B.csv")
+
+#-------------------------------------------------------------------------------
+
+sig_enhancers <- subset(results_age, adj.P.Val < 0.05)
+#write.csv(sig_enhancers, "./data/Global_DE_volcano_without.csv")
+
+# writing differential regions in a bed file
+sig_enhancers$X <- rownames(sig_enhancers)
+sig_enhancers <- sig_enhancers %>%  mutate(chr = str_extract(sig_enhancers$X, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(sig_enhancers$X, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(sig_enhancers$X,"(?<=-)\\d+")))
+#write.table(sig_enhancers[, c("chr", "start", "end")], "./data/DE_enh_all.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+#-------------------------------------------------------------------------------
+
+#plotting the fractions
+vals <- c(DE_enh = nrow(sig_enhancers), All_enh = nrow(enhancers))
+
+print(pie(vals, labels = paste0(names(vals), " (", round(100*vals/sum(vals),1), "%)"), col = c("#FF8E33", "grey70"), lty = 0.5))
+
+#archiving
+png("./Figure/3B_2.png", width = 5, height = 4, units = "in", res = 300)
+pie(vals, labels = paste0(names(vals), " (", round(100*vals/sum(vals),1), "%)"), col = c("#FF8E33", "grey70"), lty = 0.5)
+dev.off()
+write.csv(vals, "./Data/3B_2.csv")
+
+```
+
+## A cross-validation testing of all enhancers for chronological age prediction (not just differential ones), using feature engineering methods
+
+```{r chronological-prediciton-CV, fig.width=12, fig.height=8}
+
+# # loading all enhancers
+# enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+# enhancers <- enhancers %>%
+#   unite("ranges", c(start:end), sep="-", remove=T) %>%
+#   unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+#   dplyr::select(-width, -strand) %>%
+#   column_to_rownames("enhancer")
+# 
+# # the cPeaks filtered enhancers
+# enh_fil <- read.table("./data/filtered_pred_enh.bed")
+# enh_fil <- enh_fil %>%  mutate(fil_enh = paste0(V1, ":", V2, "-", V3))
+# 
+# # loading metadata
+# meta.enh <- read.csv("./data/sample_metadata.csv")
+# meta.enh$Tissue_cat <- as.numeric(as.factor(meta.enh$Tissue))
+# meta.enh_without <- meta.enh[!grepl("brain|hippocampus|placenta|chorion|amnion|thymus|vagina|urinary bladder|testis|skin|prostate gland|parathyroid adenoma|ovary|duodenal mucosa|adipose tissue|breast epithelium", meta.enh$Tissue, ignore.case = TRUE), ]
+# 
+# #sample and feature filtering
+# enhancers <- enhancers[enh_fil$fil_enh, meta.enh_without$sample, drop = FALSE]
+# enhancers <- as.data.frame(t(enhancers))
+# 
+# # creating cross validation folds
+# folds <- createFolds(meta.enh_without$Age, k = 10, list = TRUE, returnTrain = FALSE)
+# 
+# # feature engineering: clustering the enhancers together in meta-clusters, followed by taking their median 
+# feature_selection <- function(mat, k) {
+#     set.seed(123)
+#     mat <- as.data.frame(mat)
+#     clustering <- kmeans(as.matrix(mat), centers = k)
+#     mat <- cbind(cluster = clustering$cluster, mat)
+#     mat_agg <- aggregate(. ~ cluster, data = mat, FUN = median)
+#     cluster_info <- mat[, "cluster", drop = FALSE]
+#     return(list(mat_agg = mat_agg, cluster_info = cluster_info))}
+# 
+# # making 1k enhancer clusters
+# clusters <- 1000
+# 
+# # Initialize empty vectors and list for storing results
+# predictor_vector <- as.numeric()
+# response_vector <- as.numeric()
+# tissue_vector <- as.character()
+# coffs <- list()
+# 
+# # Perform k-fold cross-validation
+# for (i in 1:length(folds)) {
+#   
+#   print(i)
+#   
+#   # testing and training indices
+#   test_indices <- as.numeric(unlist(folds[i]))
+#   train_indices <- as.numeric(base::setdiff(1:nrow(enhancers), test_indices))
+#   
+#   test_data <- enhancers[test_indices, ]
+#   train_data <- enhancers[train_indices, ]
+#   
+#   test_meta.enh_without <- meta.enh_without[test_indices, ]
+#   train_meta.enh_without <- meta.enh_without[train_indices, ]
+#   
+#   #feature selection by strong correlation
+#   cor_results <- sapply(train_data, function(col) {cor(col, train_meta.enh_without$Age, method = "spearman", use = "complete.obs")})
+#   cor_results <- names(tail(sort(abs((cor_results))), n = length(cor_results)/50))
+#   
+#   test_data_sub <- test_data[, cor_results]
+#   train_data_sub <- train_data[, cor_results]
+#   
+#   #feature selection
+#   featureselction_obj <- feature_selection(t(train_data_sub), clusters)
+#   train_data_sub_clust <- featureselction_obj$mat_agg
+#   train_data_sub_clust$cluster <- NULL
+#   rownames(train_data_sub_clust) <- paste("cluster", seq_len(nrow(train_data_sub_clust)), sep = " ")
+#   train_data_sub_clust <- rbind(tissue_cat = train_meta.enh_without$Tissue_cat, train_data_sub_clust)
+#   
+#   # Train elastic net regression model
+#   set.seed(123)
+#   model <- cv.glmnet(x = as.matrix(t(train_data_sub_clust)), y = log(as.numeric(train_meta.enh_without$Age)), 
+#                      nfolds = 30, alpha = 0.1, family = "gaussian")
+#   
+#   # Prepare test data for prediction
+#   test_data_sub <- test_data_sub[, colnames(test_data_sub) %in% rownames(featureselction_obj$cluster_info)]
+#   test_data_sub <- test_data_sub[, match(rownames(featureselction_obj$cluster_info), colnames(test_data_sub))]
+#   test_data_sub <- rbind(cluster = featureselction_obj$cluster_info$cluster, test_data_sub)
+#   test_data_sub <- as.data.frame(t(test_data_sub))
+#   test_data_sub <- aggregate(. ~ cluster, data = test_data_sub, FUN = median)
+#   test_data_sub$cluster <- NULL
+#   test_data_sub <- rbind(tissue_cat = test_meta.enh_without$Tissue_cat, test_data_sub)
+# 
+#   # Make predictions
+#   y_pred <- exp(as.numeric(predict(model, as.matrix(t(test_data_sub)))))
+#   
+#   predictor_vector <- c(predictor_vector, y_pred)
+#   response_vector <- c(response_vector, as.numeric(test_meta.enh_without$Age))
+#   tissue_vector <- c(tissue_vector, as.character(test_meta.enh_without$Tissue))
+#   
+#   # Extract model coefficients
+#   coefficients <- coef(model, s = model$lambda.min)
+#   coefficients <- as.data.frame(as.matrix(coefficients)) %>%  dplyr::filter(.data[[colnames(.)[1]]] != 0)  
+#   coefficients_row_names <- gsub("^cluster ", "", rownames(coefficients))
+#   filtered_cluster <- featureselction_obj$cluster_info %>% filter(cluster %in% coefficients_row_names)
+#   filtered_cluster$enh <- rownames(filtered_cluster)
+#   rownames(coefficients) <- sub("cluster ", "", rownames(coefficients))
+#   coefficients <- coefficients[-1, , drop = FALSE]
+#   to_save <- merge(filtered_cluster, coefficients, by.x = "cluster", by.y = "row.names", all.x = TRUE)
+#   coffs[[i]] <- to_save
+# }
+# 
+# corr <- data.frame(predictor_vector, response_vector, tissue_vector)
+# write.csv(corr, "./data/All_CV_improved.csv", row.names = FALSE)
+
+#-------------------------------------------------------------------------------
+
+# load pre-computed table
+corr <- read.csv("./data/All_CV_improved.csv")
+
+cor_test_result <- cor(corr$predictor_vector, corr$response_vector)
+error <- round(median(abs(corr$predictor_vector - corr$response_vector)), digits = 2)
+rmse <- sqrt(mean((corr$response_vector - corr$predictor_vector)^2))
+
+# Generate performance plot
+label <- paste("Correlation:", round(cor_test_result, 2), "\nMedian Error (years):", error, "\nRMSE (years):", round(rmse, 2))
+
+# defined tissue colors
+meta.enh <- read.csv("./data/sample_metadata.csv")
+tissue_colors <- paletteer_d("ggsci::default_igv")[1:length(unique(meta.enh$Tissue))]
+names(tissue_colors) <- unique(meta.enh$Tissue)
+
+# plotting
+cv_plt <- ggplot(corr, aes(x = response_vector, y = predictor_vector, color=tissue_vector)) +
+  geom_point(alpha = 0.9, size = 2) +
+  geom_smooth(method = "lm", se = TRUE, color = "blue") +
+  geom_abline(intercept = 0, slope = 1, color = "red", linetype = "dashed") +
+  annotate("text", x = 15, y = max(corr$predictor_vector) - 3, label = label, size = 5) +
+  scale_color_manual(values = tissue_colors) +
+  labs(x = "Chronological Age (years)", y = "Predicted Age (years)") + 
+  theme(plot.title = element_text(size = 18), axis.title.x = element_text(size = 18), axis.title.y = element_text(size = 20),
+        axis.text.x = element_text(size = 22, color = "black"), axis.text.y = element_text(size = 22, color = "black"),
+        panel.background = element_rect(fill = "white"), panel.grid.major = element_line(color = "gray", linetype = "dotted"), legend.position = "right")
+print(cv_plt)
+
+#archiving
+ggsave(filename = "./Figure/Supp_5a.png", plot = cv_plt, width = 12, height = 8)
+write.csv(corr, "./Data/Supp_5a.csv", row.names = FALSE)
+
+```
+
+## Training an elastic-net chronological age predictor over differential enhancers, followed by plotting the prediction performance on untrained samples
+
+```{r enhancer-aging-clock, fig.width=8, fig.height=6, warning=FALSE}
+
+# loading enhancer activity
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+# loading metadata
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+# categorizing tissues, and splitting the cohort into those used/not-used for differential analysis
+meta.enh$Tissue_cat <- as.numeric(as.factor(meta.enh$Tissue))
+meta.enh_without <- meta.enh[!grepl("brain|hippocampus|placenta|chorion|amnion|thymus|vagina|urinary bladder|testis|skin|prostate gland|parathyroid adenoma|ovary|duodenal mucosa|adipose tissue|breast epithelium", meta.enh$Tissue, ignore.case = TRUE), ]
+meta.enh_with <- meta.enh[grepl("brain|hippocampus|placenta|chorion|amnion|thymus|vagina|urinary bladder|testis|skin|prostate gland|parathyroid adenoma|ovary|duodenal mucosa|adipose tissue|breast epithelium", meta.enh$Tissue, ignore.case = TRUE), ]
+
+# the differential enhancers
+enh_lin <- read.csv("./data/Global_DE_volcano_without.csv")$X
+
+#sample and feature filtering
+enhancers_train <- enhancers[, meta.enh_without$sample, drop = FALSE]
+enhancers_train <- enhancers_train[enh_lin, , drop = FALSE]
+enhancers_train <- as.data.frame(t(enhancers_train))
+enhancers_train <- cbind(tissue = meta.enh_without$Tissue_cat, enhancers_train)
+
+#tried with alpha=0.1, 0.5, 0.9 and 0.1 works best; also log transformed target vector works best
+set.seed(123)
+model <- cv.glmnet(x = as.matrix(enhancers_train), y = log(as.numeric(meta.enh_without$Age)), nfolds = 30, alpha = 0.1, family = "gaussian")
+
+enhancers_test <- enhancers[, meta.enh_with$sample, drop = FALSE]
+enhancers_test <- enhancers_test[enh_lin, , drop = FALSE]
+enhancers_test <- as.data.frame(t(enhancers_test))
+enhancers_test <- cbind(tissue = meta.enh_with$Tissue_cat, enhancers_test)
+
+# predicting over untrained samples
+y_pred <- exp(as.numeric(predict(model, as.matrix(enhancers_test))))
+
+#finding the absolute errors
+error <- abs(y_pred - meta.enh_with$Age)
+
+meta.enh_with$pred_errors <- error
+
+# reorder Tissue by median pred_errors (low → high)
+meta.enh_with <- meta.enh_with %>%  mutate(Tissue = reorder(Tissue, pred_errors, FUN = median))
+
+# defined tissue colors
+tissue_colors <- paletteer_d("ggsci::default_igv")[1:length(unique(meta.enh$Tissue))]
+names(tissue_colors) <- unique(meta.enh$Tissue)
+
+plt <- ggplot(meta.enh_with,
+              aes(x = pred_errors, y = Tissue, fill = Tissue)) +
+  geom_violin(trim = FALSE,
+              alpha = 0.8,
+              linewidth = 0.3) +
+  geom_boxplot(width = 0.15,
+               outlier.shape = NA,
+               alpha = 0.5,
+               linewidth = 0.3) +
+  scale_fill_manual(values = tissue_colors) +
+  theme_bw() +
+  theme(panel.border = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_line(),
+    axis.line = element_line(linewidth = 0.3),
+    legend.position = "none",
+    axis.text.y = element_text(size = 14), axis.text.x = element_text(size = 12)) +
+  geom_vline(xintercept = median(meta.enh_without$Age, na.rm = TRUE),
+    linetype = "dashed",
+    linewidth = 0.6,
+    color = "red") +
+  labs(x = "Absolute errors (yrs)",
+    y = "Tissues",
+    title = "Global DEEs other tissue age prediction")
+print(plt)
+
+#archiving
+ggsave("./Figure/Supp_5b.png", plot = plt, width = 8, height = 6)
+write.csv(meta.enh_with, "./Data/Supp_5b.csv")
+
+```
+
+## Visualizing age differentially changing enhancers (AEs) in Heart, Lung, Muscles along with PC1 loadings
+
+```{r Heart-Lung-Muscle-AEs, fig.width=16, fig.height=12}
+
+#loading the data, metadata and filtering enhancers
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+meta.enh_lung <- meta.enh[grepl("lung", meta.enh$Tissue, ignore.case = TRUE), ]
+meta.enh_muscle <- meta.enh[grepl("muscle", meta.enh$Tissue, ignore.case = TRUE), ]
+meta.enh_heart <- meta.enh[grepl("heart", meta.enh$Tissue, ignore.case = TRUE), ]
+
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+enh_lin <- read.csv("./data/Global_DE_volcano_without.csv")$X
+enhancers <- enhancers[enh_lin, ]
+
+#Heat map for Lung
+
+#sample filtering
+enhancers_lung <- enhancers[, meta.enh_lung$sample]
+
+# PCA loadings
+mat <- as.matrix(enhancers_lung)
+pca.res <- prcomp(t(mat), center = TRUE, scale = FALSE)
+
+#Looking at PCA PC1 loading to find the most important enhancers
+# Extract loadings (feature contributions to each PC)
+loadings <- pca.res$rotation
+# For PC1:
+pc1_contrib_lung <- data.frame(PC1 = loadings[, 1])
+
+rng     <- range(meta.enh$Age, na.rm = TRUE)
+brks    <- rng[1] + diff(rng) * c(0, .5, .75, .9, 1)
+col_fun <- colorRamp2(brks, c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D"))
+
+cols.ca <- list(Age = col_fun)
+
+ca.chip = HeatmapAnnotation(df=meta.enh_lung %>%
+                      dplyr::select(Age),
+                      col=cols.ca,
+                      show_annotation_name = TRUE)
+
+chip.heatmap <- colorRamp2::colorRamp2(c(0, 1), c("white", "#90305A"))
+
+ca.chip_row = rowAnnotation(PC1=pc1_contrib_lung$PC1, col = list(PC1 = colorRamp2(c(min(pc1_contrib_lung$PC1), 0, max(pc1_contrib_lung$PC1)), c("#290AD8", "white", "#A50021"))), show_annotation_name = TRUE, annotation_name_rot = 45, width = unit(8, "cm"))
+
+ht.enh_lung <- Heatmap(as.matrix(enhancers_lung), 
+        column_title = "Lung AE", 
+        name = "Enhancer activity",
+        col=chip.heatmap,
+        top_annotation = ca.chip, right_annotation = ca.chip_row,
+        cluster_columns = FALSE, show_column_names = FALSE,
+        show_row_names = FALSE, cluster_rows = FALSE)
+
+#Heat map for Muscle
+
+#sample filtering
+enhancers_muscle <- enhancers[, meta.enh_muscle$sample]
+
+# PCA loadings
+mat <- as.matrix(enhancers_muscle)
+pca.res <- prcomp(t(mat), center = TRUE, scale = FALSE)
+
+#Looking at PCA PC1 loading to find the most important enhancers
+# Extract loadings (feature contributions to each PC)
+loadings <- pca.res$rotation
+# For PC1:
+pc1_contrib_muscle <- data.frame(PC1 = loadings[, 1])
+
+ca.chip = HeatmapAnnotation(df=meta.enh_muscle %>%
+                      dplyr::select(Age),
+                      col=cols.ca,
+                      show_annotation_name = TRUE)
+
+chip.heatmap <- colorRamp2::colorRamp2(c(0, 1), c("white", "#90305A"))
+
+ca.chip_row = rowAnnotation(PC1=pc1_contrib_muscle$PC1, col = list(PC1 = colorRamp2(c(min(pc1_contrib_muscle$PC1), 0, max(pc1_contrib_muscle$PC1)), c("#290AD8", "white", "#A50021"))), show_annotation_name = TRUE, annotation_name_rot = 45, width = unit(8, "cm"))
+
+ht.enh_muscle <- Heatmap(as.matrix(enhancers_muscle), 
+        column_title = "Muscle AE", 
+        name = "Enhancer activity",
+        col=chip.heatmap,
+        top_annotation = ca.chip, right_annotation = ca.chip_row,
+        cluster_columns = FALSE, show_column_names = FALSE,
+        show_row_names = FALSE, cluster_rows = FALSE)
+
+#Heatmap for Heart
+
+#sample filtering
+enhancers_heart <- enhancers[, meta.enh_heart$sample]
+
+# PCA loadings
+mat <- as.matrix(enhancers_heart)
+pca.res <- prcomp(t(mat), center = TRUE, scale = FALSE)
+
+#Looking at PCA PC1 loading to find the most important enhancers
+# Extract loadings (feature contributions to each PC)
+loadings <- pca.res$rotation
+# For PC1:
+pc1_contrib_heart <- data.frame(PC1 = loadings[, 1])
+
+ca.chip = HeatmapAnnotation(df=meta.enh_heart %>%
+                      dplyr::select(Age),
+                      col=cols.ca,
+                      show_annotation_name = TRUE)
+
+chip.heatmap <- colorRamp2::colorRamp2(c(0, 1), c("white", "#90305A"))
+
+ca.chip_row = rowAnnotation(PC1=pc1_contrib_heart$PC1, col = list(PC1 = colorRamp2(c(min(pc1_contrib_heart$PC1), 0, max(pc1_contrib_heart$PC1)), c("#290AD8", "white", "#A50021"))), show_annotation_name = TRUE, annotation_name_rot = 45, width = unit(8, "cm"))
+
+ht.enh_heart <- Heatmap(as.matrix(enhancers_heart), 
+        column_title = "Heart AE", 
+        name = "Enhancer activity",
+        col=chip.heatmap,
+        top_annotation = ca.chip, right_annotation = ca.chip_row,
+        cluster_columns = FALSE, show_column_names = FALSE,
+        show_row_names = FALSE, cluster_rows = TRUE, row_split = 4)
+
+plt <- ht.enh_heart + ht.enh_lung + ht.enh_muscle
+print(plt)
+
+colnames(enhancers_lung) <- paste(colnames(enhancers_lung), "lung", sep = "_") 
+colnames(enhancers_muscle) <- paste(colnames(enhancers_muscle), "muscle", sep = "_") 
+colnames(enhancers_heart) <- paste(colnames(enhancers_heart), "heart", sep = "_") 
+
+#archiving
+write.csv(as.data.frame(cbind(enhancers_lung, enhancers_muscle, enhancers_heart)), "./Data/3D_and_Supp_7.csv", row.names = FALSE)
+png("./Figure/3D_and_Supp_7.png", width=16, height = 12, units = "in", res = 300)
+plt
+dev.off()
+
+```
+
+## PCA on age differentially changing enhancers (AEs) in Heart, Lung, Muscles
+
+```{r Heart-Lung-Muscle-PCA, fig.width=8, fig.height=6}
+
+# loading enhaners and metadata
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+# age coloring
+rng     <- range(meta.enh$Age, na.rm = TRUE)
+brks    <- rng[1] + diff(rng) * c(0, .5, .75, .9, 1)
+col_fun <- colorRamp2(brks, c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D"))
+
+# differential enhancers
+enh_lin = read.csv("./data/Global_DE_volcano_without.csv")$X
+
+#-------------------------------------------------------------------------------
+
+#make PCA from AEs for all three tissues, followed by getting top 20% of PC1 loading contribution features
+#sub-setting, PCA, and finding PC1 loadings respectively
+
+# heart
+meta.enh_tmp <- meta.enh[grepl("heart", meta.enh$Tissue, ignore.case = TRUE), ]
+enhancers_tmp <- enhancers[, meta.enh_tmp$sample]
+sig_enhancers_scores <- if(all(grepl("^\\d+$", as.character(enh_lin)))) enhancers_tmp[as.integer(enh_lin), ] else enhancers_tmp[as.character(enh_lin), ]
+mat <- as.matrix(sig_enhancers_scores)
+pca.res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+percentVar <- round(100 * pca.res$sdev^2 / sum(pca.res$sdev^2), 1)
+pca.df <- data.frame(pca.res$x) %>% tibble::rownames_to_column("ID") %>% dplyr::left_join(meta.enh_tmp, by = c("ID" = "sample"))
+plt <- ggplot2::ggplot(pca.df, ggplot2::aes(x = PC1, y = PC2, color = Age)) +
+  ggplot2::geom_point(alpha = 0.7, size = 7) +
+  ggplot2::xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ggplot2::ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggrepel::geom_text_repel(ggplot2::aes(label = Age), size = 3) +
+  ggplot2::labs(title = "PCA", subtitle = paste("n =", nrow(mat))) +
+  ggplot2::scale_color_gradientn(colours = col_fun(seq(0, 84,length.out=100))) +
+  ggplot2::theme_bw() + ggplot2::theme(legend.position = "right")
+print(plt)
+
+#archiving
+write.csv(pca.df, "./Data/3C.csv")
+ggsave(plot = plt, filename = "./Figure/3C.png",  width = 8, height = 6)
+
+loadings <- pca.res$rotation
+pc1_contrib <- data.frame(Feature = rownames(loadings), PC1 = (loadings[,1]))
+pc1_top <- head(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_bottom <- tail(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_imp_heart <- rbind(pc1_top, pc1_bottom)
+
+#-------------------------------------------------------------------------------
+
+# lungs
+meta.enh_tmp <- meta.enh[grepl("lung", meta.enh$Tissue, ignore.case = TRUE), ]
+enhancers_tmp <- enhancers[, meta.enh_tmp$sample]
+sig_enhancers_scores <- if(all(grepl("^\\d+$", as.character(enh_lin)))) enhancers_tmp[as.integer(enh_lin), ] else enhancers_tmp[as.character(enh_lin), ]
+mat <- as.matrix(sig_enhancers_scores)
+pca.res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+percentVar <- round(100 * pca.res$sdev^2 / sum(pca.res$sdev^2), 1)
+pca.df <- data.frame(pca.res$x) %>% tibble::rownames_to_column("ID") %>% dplyr::left_join(meta.enh_tmp, by = c("ID" = "sample"))
+plt <- ggplot2::ggplot(pca.df, ggplot2::aes(x = PC1, y = PC2, color = Age)) +
+  ggplot2::geom_point(alpha = 0.7, size = 7) +
+  ggplot2::xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ggplot2::ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggrepel::geom_text_repel(ggplot2::aes(label = Age), size = 3) +
+  ggplot2::labs(title = "PCA", subtitle = paste("n =", nrow(mat))) +
+  ggplot2::scale_color_gradientn(colours = col_fun(seq(0, 84,length.out=100))) +
+  ggplot2::theme_bw() + ggplot2::theme(legend.position = "right")
+print(plt)
+
+#archiving
+write.csv(pca.df, "./Data/Supp_6_1.csv")
+ggsave(plot = plt, filename = "./Figure/Supp_6_1.png",  width = 8, height = 6)
+
+loadings <- pca.res$rotation
+pc1_contrib <- data.frame(Feature = rownames(loadings), PC1 = (loadings[,1]))
+pc1_top <- head(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_bottom <- tail(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_imp_lungs <- rbind(pc1_top, pc1_bottom)
+
+#-------------------------------------------------------------------------------
+
+# muscles
+meta.enh_tmp <- meta.enh[grepl("muscle", meta.enh$Tissue, ignore.case = TRUE), ]
+enhancers_tmp <- enhancers[, meta.enh_tmp$sample]
+sig_enhancers_scores <- if(all(grepl("^\\d+$", as.character(enh_lin)))) enhancers_tmp[as.integer(enh_lin), ] else enhancers_tmp[as.character(enh_lin), ]
+mat <- as.matrix(sig_enhancers_scores)
+pca.res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+percentVar <- round(100 * pca.res$sdev^2 / sum(pca.res$sdev^2), 1)
+pca.df <- data.frame(pca.res$x) %>% tibble::rownames_to_column("ID") %>% dplyr::left_join(meta.enh_tmp, by = c("ID" = "sample"))
+plt <- ggplot2::ggplot(pca.df, ggplot2::aes(x = PC1, y = PC2, color = Age)) +
+  ggplot2::geom_point(alpha = 0.7, size = 7) +
+  ggplot2::xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ggplot2::ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggrepel::geom_text_repel(ggplot2::aes(label = Age), size = 3) +
+  ggplot2::labs(title = "PCA", subtitle = paste("n =", nrow(mat))) +
+  ggplot2::scale_color_gradientn(colours = col_fun(seq(0, 84,length.out=100))) +
+  ggplot2::theme_bw() + ggplot2::theme(legend.position = "right")
+print(plt)
+
+#archiving
+write.csv(pca.df, "./Data/Supp_6_2.csv")
+ggsave(plot = plt, filename = "./Figure/Supp_6_2.png",  width = 8, height = 6)
+
+loadings <- pca.res$rotation
+pc1_contrib <- data.frame(Feature = rownames(loadings), PC1 = (loadings[,1]))
+pc1_top <- head(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_bottom <- tail(pc1_contrib[order(-pc1_contrib$PC1), , drop = FALSE], n = ceiling(nrow(pc1_contrib) * 0.20))
+pc1_imp_muscle <- rbind(pc1_top, pc1_bottom)
+
+#-------------------------------------------------------------------------------
+
+# # Saving the top 20% loading from both the positive and negative side for the respective tissues
+# result_lung_enh <- as.data.frame(cbind(Feature = pc1_imp_lungs$Feature, PC1 = pc1_imp_lungs$PC1))
+# result_heart_enh <- as.data.frame(cbind(Feature = pc1_imp_heart$Feature, PC1 = pc1_imp_heart$PC1))
+# result_muscle_enh <- as.data.frame(cbind(Feature = pc1_imp_muscle$Feature, PC1 = pc1_imp_muscle$PC1))
+# write.csv(result_lung_enh, "./data/Lung_top_DEE.csv", row.names = FALSE)
+# write.csv(result_heart_enh, "./data/Heart_top_DEE.csv", row.names = FALSE)
+# write.csv(result_muscle_enh, "./data/Muscle_top_DEE.csv", row.names = FALSE)
+
+```
+
+## Metadata for heart omic profiles
+
+```{r Heart-metadata, fig.width=3, fig.height=4}
+
+#sample distribution for all samples
+
+metdata_DNAm <- read.csv("./data/DNAm_metadata.csv")
+metdata_ATAC <- read_tsv("./data/ATACseq_metadata.tsv")
+metdata_ATAC$age <- as.numeric(gsub(" years", "", metdata_ATAC$`Biosample age`))
+
+metdata_hist <- read.csv("./data/sample_metadata.csv")
+metdata_hist <- metdata_hist[grepl("heart", metdata_hist$Tissue, ignore.case = TRUE), ]
+
+df <- tibble(age = c(metdata_DNAm$Age, metdata_ATAC$age, metdata_hist$Age),
+  group = c(rep("DNAm", length(metdata_DNAm$Age)),
+            rep("Chromatin", length(metdata_ATAC$age)),
+            rep("Histone", length(metdata_hist$Age))))
+df_count <- df %>% count(age, group)
+
+plt <- ggplot(df_count, aes(x = factor(age), y = n, fill = group)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "DNAm" = "#6B7A8F",
+    "Chromatin" = "#A17C6B",
+    "Histone" = "#7FA38D")) +
+  labs(x = "Age", y = "Count", fill = "Group") +
+  theme_classic()
+print(plt)
+
+#archiving
+write.csv(df_count, "./Data/4A.csv")
+ggsave("./Figure/4A.png", plot = plt, width = 3, height = 4)
+
+```
+
+## Clustering and plotting the age differential enhancer activity in heart
+
+- Arranging the data-structure for running clust
+- Before: 
+    conda create -n clust-env python=3.11
+    conda activate clust-env
+    conda install numpy=1.26 scipy scikit-learn
+    conda install -c bioconda clust
+
+```{r Heart-enhancers-clustering, fig.width=26, fig.height=5}
+
+# loading enhancers and metadata
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+
+enhancers <- enhancers %>%
+  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+
+# filtering for heart samples
+meta.enh_heart <- meta.enh[grepl("heart", meta.enh$Tissue, ignore.case = TRUE), ]
+
+# separating in categories for further analysis 
+meta.enh_heart$age_cat <- ntile(meta.enh_heart$Age, 6)
+meta.enh_heart$age_cat <- meta.enh_heart$age_cat + 1
+meta.enh_heart$age_cat[[1]] = "1"
+meta.enh_heart$age_cat[[2]] = "1"
+meta.enh_heart$age_cat[[16]] = "4"
+
+enhancers_heart <- enhancers[, meta.enh_heart$sample, drop = FALSE]
+
+# loading differential enhancers
+enh_lin <- read.csv("./data/Global_DE_volcano_without.csv")$X
+enhancers_heart_diff <- as.data.frame(enhancers_heart[enh_lin,])
+
+enh.sel.long_heart <- enhancers_heart_diff %>% rownames_to_column("enh") %>%
+  pivot_longer(cols = -enh,
+    names_to = "sample",
+    values_to = "score") %>%
+  left_join(meta.enh_heart, by = "sample")
+
+enh.sel.means_heart <- enh.sel.long_heart %>%
+  group_by(enh, age_cat) %>% dplyr::summarize(mean.score = mean(score, na.rm=T)) %>%
+  pivot_wider(names_from = age_cat, values_from = mean.score) %>% dplyr::rename(ID=enh)
+
+# write.table(enh.sel.means_heart, "./data/enhancers/enh_to_cluster_run1.txt", 
+#              sep="\t", col.names=T, row.names=F, quote=F)
+
+#-------------------------------------------------------------------------------
+
+#the particular conda environment run clust
+#conda <- "/conda/bin/conda"
+directory <- "./data/enhancers/"
+
+# Sys.setenv(PYTHONNOUSERSITE     = "1",   # use only clust-env's packages, not ~/.local
+#   NUMEXPR_MAX_THREADS  = "64",
+#   NUMEXPR_NUM_THREADS  = "8"    # silences the nthreads warning
+# )
+
+remaining <- enh.sel.means_heart
+all_clusters <- list()
+n_done <- 0
+
+for (i in 1:5) {
+  
+  # write.table(remaining, file = paste0(directory, "enh_to_cluster_run", i, ".txt"),
+  #             sep = "\t", col.names = TRUE, row.names = FALSE, quote = FALSE)
+  # system2(conda, c("run", "-n", "clust-env", "--no-capture-output", "clust",
+  #                  paste0(directory, "enh_to_cluster_run", i, ".txt"), "-n", "4",
+  #                  "-o", paste0(directory, "run", i)))
+
+  cl <- read_tsv(paste0(directory, "run", i, "/Clusters_Objects.tsv"),
+                 col_types = cols(.default = "c"))
+  k  <- ncol(cl)
+  colnames(cl) <- paste0("C", n_done + seq_len(k))   # cumulative, no overlap
+
+  cl <- cl %>% pivot_longer(everything(), names_to = "cluster", values_to = "co") %>%
+    filter(!is.na(co), co != "Genes")
+
+  all_clusters[[i]] <- cl
+  remaining <- remaining %>% filter(!ID %in% cl$co)
+  n_done <- n_done + k
+}
+
+#-------------------------------------------------------------------------------
+
+#plotting clusters together
+
+# getting the zscores for clustered enhancers from clust
+zscores.data1 <- read_tsv("./data/enhancers/run1/Processed_Data/enh_to_cluster_run1.txt_processed.tsv")
+zscores.data2 <- read_tsv("./data/enhancers/run2/Processed_Data/enh_to_cluster_run2.txt_processed.tsv")
+zscores.data3 <- read_tsv("./data/enhancers/run3/Processed_Data/enh_to_cluster_run3.txt_processed.tsv")
+zscores.data4 <- read_tsv("./data/enhancers/run4/Processed_Data/enh_to_cluster_run4.txt_processed.tsv")
+zscores.data5 <- read_tsv("./data/enhancers/run5/Processed_Data/enh_to_cluster_run5.txt_processed.tsv")
+
+#merging the zscores with cluster information
+clust_m1 <- merge(zscores.data1, all_clusters[[1]], by.x = "Genes", by.y = "co")
+clust_m2 <- merge(zscores.data2, all_clusters[[2]], by.x = "Genes", by.y = "co")
+clust_m3 <- merge(zscores.data3, all_clusters[[3]], by.x = "Genes", by.y = "co")
+clust_m4 <- merge(zscores.data4, all_clusters[[4]], by.x = "Genes", by.y = "co")
+clust_m5 <- merge(zscores.data5, all_clusters[[5]], by.x = "Genes", by.y = "co")
+clust_m <- rbind(clust_m1, clust_m2, clust_m3, clust_m4, clust_m5)
+
+# long form data curation
+df_long <- clust_m %>%
+  dplyr::mutate(row_id = row_number()) %>%
+  tidyr::pivot_longer(
+    cols = matches("^[0-9]+$"),    
+    names_to = "x",
+    values_to = "y") %>%
+  mutate(x = as.numeric(x))
+
+df_long$cluster <- factor(df_long$cluster,  levels = paste0("C", 1:13))
+df_long$x_mod <- c(3, 34, 44, 54, 58, 64, 71)[df_long$x]
+
+# plotting
+plt <- ggplot(df_long, aes(x = x_mod, y = y, group = row_id, color = cluster)) +
+  geom_line() +
+  facet_wrap(~ cluster, ncol = 13) +  
+  scale_color_manual(values = c("C1"  = "grey60",  
+  "C2"  = "grey60", 
+  "C3"  = "grey60",  
+  "C4"  = "grey60",  
+  "C5"  = "grey60",  
+  "C6"  = "grey60",  
+  "C7"  = "grey60", 
+  "C8"  = "grey60",   
+  "C9"  = "grey60",  
+  "C10" = "grey60", 
+  "C11" = "grey60", 
+  "C12" = "grey60",
+  "C13" = "grey60"))  +
+  theme_minimal() +  labs(title = "", x = "Aging (yrs)", y = "z-scores") +
+  theme(panel.grid = element_blank(),
+    axis.line = element_line(color = "black", linewidth = 0.4),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 14),
+    axis.ticks.x = element_line(color = "black", linewidth = 0.6),
+    axis.ticks.y = element_line(color = "black", linewidth = 0.6),
+    axis.ticks.length = unit(5, "pt"),
+    axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none") + 
+  scale_x_continuous(breaks = c(3, 34, 44, 54, 58, 64, 71))
+
+#archiving
+write.csv(df_long, "./Data/4B_2_Supp8.csv")
+ggsave("./Figure/4B_2_Supp8.png", plot = plt, width = 26, height = 3)
+
+#-------------------------------------------------------------------------------
+
+# plotting the pie chart for number of enhancers per cluster 
+cluster_frac <- df_long %>% distinct(row_id, cluster) %>% count(cluster, name = "n") %>% 
+  mutate(fraction = n / 2358, label = scales::percent(fraction, accuracy = 0.1))
+
+pie_df <- cluster_frac %>%
+  transmute(cluster,
+    slice = "This cluster",
+    value = fraction) %>%
+  bind_rows(cluster_frac %>%
+      transmute(cluster,
+        slice = "Other",
+        value = 1 - fraction))
+
+plt2 <- ggplot(pie_df, aes(x = "", y = value, fill = slice)) +
+  geom_bar(stat = "identity", width = 1) +
+  coord_polar(theta = "y") +
+  facet_wrap(~ cluster, ncol = 13) +
+  scale_fill_manual(values = c("This cluster" = "grey40",  "Other" = "grey90")) +
+  theme_void() +
+  theme(strip.text = element_text(size = 9),  legend.position = "none") +
+  labs(title = "") +
+  geom_text(data = cluster_frac, aes(x = "", y = fraction, label = paste0("n = ", n)), inherit.aes = FALSE, size = 3)
+
+#archiving
+write.csv(pie_df, "./Data/4B_1_Supp8.csv")
+ggsave("./Figure/4B_1_Supp8.png", plot = plt2, width = 26, height = 3)
+
+print(plt2)
+print(plt)
+
+#-------------------------------------------------------------------------------
+
+#plotting means of AEs activity in a cluster together
+
+enh.sel.means_heart_plot <- merge(enh.sel.means_heart, clust_m[, c("Genes", "cluster")], by.x = "ID", by.y = "Genes")
+
+plot.data <- enh.sel.means_heart_plot %>% pivot_longer(cols = -c(ID, cluster),
+                names_to = "age", values_to = "mean.score",
+                values_drop_na = TRUE) %>% mutate(age_cat = case_when(age ==1 ~ 3,
+                             age ==2 ~ 34,
+                             age ==3 ~ 44,
+                             age ==4 ~ 54,
+                             age ==5 ~ 58,
+                             age ==6 ~ 64, 
+                             age ==7 ~ 71))
+plot.data$age_cat <- as.factor(plot.data$age_cat)
+plot.data$cluster <- factor(plot.data$cluster,  levels = paste0("C", 1:13))
+
+plt3 <- ggplot(plot.data, aes(x = mean.score, y = age_cat, height = ..density..)) + 
+  geom_density_ridges(stat = "density", trim = TRUE, alpha = 0.8, scale = 2) +
+  facet_wrap(~cluster, ncol = 13) +
+  scale_x_continuous(limits = c(0,1)) +
+  theme_minimal() + 
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", linewidth = 0.4),
+        axis.title = element_text(size = 16),
+        axis.text = element_text(size = 14),
+        axis.ticks.x = element_line(color = "black", linewidth = 0.6),
+        axis.ticks.y = element_line(color = "black", linewidth = 0.6),
+        axis.ticks.length = unit(5, "pt"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  xlab("Mean enhancer score") +
+  ylab("Age (yrs)")
+print(plt3)
+
+#archiving
+write.csv(plot.data, "./Data/4C_Supp8.csv")
+ggsave("./Figure/4C_Supp8.png", plot = plt3, width = 26, height = 3)
+
+```
+
+## Writing some of these selected clusters as bed regions for further analysis
+
+```{r creating-BEDs, eval = FALSE}
+
+# reading the clusters to combine in a data structure
+directory <- "./data/enhancers/"
+all_clusters <- list()
+n_done <- 0
+
+for (i in 1:5) {
+
+  cl <- read_tsv(paste0(directory, "run", i, "/Clusters_Objects.tsv"),
+                 col_types = cols(.default = "c"))
+  k  <- ncol(cl)
+  colnames(cl) <- paste0("C", n_done + seq_len(k))   # cumulative, no overlap
+
+  cl <- cl %>% pivot_longer(everything(), names_to = "cluster", values_to = "co") %>%
+    filter(!is.na(co), co != "Genes")
+
+  all_clusters[[i]] <- cl
+  n_done <- n_done + k
+}
+
+# combining them together
+clust.enhancers_fin <- rbind(all_clusters[[1]], all_clusters[[2]], all_clusters[[3]], all_clusters[[4]], all_clusters[[5]]) 
+
+# creating tables, and writing them for individual cluster of interests
+clust.enhancers_C1 <- clust.enhancers_fin[clust.enhancers_fin$cluster %in% c("C1"), ]
+clust.enhancers_C1 <- clust.enhancers_C1 %>%  mutate(chr = str_extract(clust.enhancers_C1$co, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(clust.enhancers_C1$co, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(clust.enhancers_C1$co,"(?<=-)\\d+")))
+# write.table(clust.enhancers_C1[, c("chr", "start", "end")], "./data/enhancers/EnhClose_C1.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+clust.enhancers_C10 <- clust.enhancers_fin[clust.enhancers_fin$cluster %in% c("C10"), ]
+clust.enhancers_C10 <- clust.enhancers_C10 %>%  mutate(chr = str_extract(clust.enhancers_C10$co, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(clust.enhancers_C10$co, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(clust.enhancers_C10$co,"(?<=-)\\d+")))
+# write.table(clust.enhancers_C10[, c("chr", "start", "end")], "./data/enhancers/EnhClose_C10.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+clust.enhancers_C2 <- clust.enhancers_fin[clust.enhancers_fin$cluster %in% c("C2"), ]
+clust.enhancers_C2 <- clust.enhancers_C2 %>%  mutate(chr = str_extract(clust.enhancers_C2$co, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(clust.enhancers_C2$co, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(clust.enhancers_C2$co,"(?<=-)\\d+")))
+# write.table(clust.enhancers_C2[, c("chr", "start", "end")], "./data/enhancers/EnhOpen_C2.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+clust.enhancers_C3 <- clust.enhancers_fin[clust.enhancers_fin$cluster %in% c("C3"), ]
+clust.enhancers_C3 <- clust.enhancers_C3 %>%  mutate(chr = str_extract(clust.enhancers_C3$co, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(clust.enhancers_C3$co, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(clust.enhancers_C3$co,"(?<=-)\\d+")))
+# write.table(clust.enhancers_C3[, c("chr", "start", "end")], "./data/enhancers/EnhOpen_C3.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+clust.enhancers_C6 <- clust.enhancers_fin[clust.enhancers_fin$cluster %in% c("C6"), ]
+clust.enhancers_C6 <- clust.enhancers_C6 %>%  mutate(chr = str_extract(clust.enhancers_C6$co, "^chr[^:]+"), 
+                                           start = as.numeric(str_extract(clust.enhancers_C6$co, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(clust.enhancers_C6$co,"(?<=-)\\d+")))
+# write.table(clust.enhancers_C6[, c("chr", "start", "end")], "./data/enhancers/EnhOpen_C6.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+#-------------------------------------------------------------------------------
+
+#sorting the beds
+#bash
+system("sort -k1,1 -k2,2n ./data/enhancers/EnhClose_C1.bed > ./data/enhancers/sorted_EnhClose_C1.bed")
+system("sort -k1,1 -k2,2n ./data/enhancers/EnhClose_C10.bed > ./data/enhancers/sorted_EnhClose_C10.bed")
+system("sort -k1,1 -k2,2n ./data/enhancers/EnhClose_C2.bed > ./data/enhancers/sorted_EnhClose_C2.bed")
+system("sort -k1,1 -k2,2n ./data/enhancers/EnhClose_C3.bed > ./data/enhancers/sorted_EnhClose_C3.bed")
+system("sort -k1,1 -k2,2n ./data/enhancers/EnhClose_C6.bed > ./data/enhancers/sorted_EnhClose_C6.bed")
+
+```
+
+## DNAm investigation of heart enhancer clusters
+
+The processed WGBS GRCh38 profiles from ENCODE
+
+```{r Heart-cluster_DNAm, fig.width=26, fig.height=5}
+
+# # creating the r object with merged DNAm profiles
+# 
+# # folder containing BED files
+# bed_dir <- "/"
+# 
+# # list all .bed files
+# bed_files <- list.files(bed_dir, pattern = "\\.bed$", full.names = TRUE)
+# 
+# # appending the columns together
+# process_bed_named <- function(file) {
+#   dt <- fread(file)
+#   dt <- dt[, .(V1, V2, V3, V11)]
+#   dt$V11 <- dt$V11 / 100
+# 
+#   sample_name <- tools::file_path_sans_ext(basename(file))
+# 
+#   gr <- GRanges(
+#     seqnames = dt$V1,
+#     ranges = IRanges(start = dt$V2, end = dt$V3))
+# 
+#   mcols(gr)[[sample_name]] <- dt$V11
+# 
+#   unique(gr)
+# }
+# 
+# gr_list <- lapply(bed_files, process_bed_named)
+# names(gr_list) <- tools::file_path_sans_ext(basename(bed_files))
+# 
+# # merging ranges based on common regions
+# gr_merged <- Reduce(function(x, y) merge(x, y), gr_list)
+# saveRDS(gr_merged, "./data/combined_ranges.rds")
+
+#-------------------------------------------------------------------------------
+
+# loading DNAm data and metadata for plotting
+metdata <- read.csv("./data/DNAm_metadata.csv")
+gr_merged <- readRDS("./data/combined_ranges.rds")
+
+# reading the clusters to combine in a data structure
+directory <- "./data/enhancers/"
+all_clusters <- list()
+n_done <- 0
+
+for (i in 1:5) {
+
+  cl <- read_tsv(paste0(directory, "run", i, "/Clusters_Objects.tsv"),
+                 col_types = cols(.default = "c"))
+  k  <- ncol(cl)
+  colnames(cl) <- paste0("C", n_done + seq_len(k))   # cumulative, no overlap
+
+  cl <- cl %>% pivot_longer(everything(), names_to = "cluster", values_to = "co") %>%
+    filter(!is.na(co), co != "Genes")
+
+  all_clusters[[i]] <- cl
+  n_done <- n_done + k
+}
+
+clust.enhancers_fin <- rbind(all_clusters[[1]], all_clusters[[2]], all_clusters[[3]], all_clusters[[4]], all_clusters[[5]]) 
+clust.enhancers_fin <- clust.enhancers_fin %>%  mutate(chr = str_extract(clust.enhancers_fin$co, "^chr[^:]+"), 
+  start = as.numeric(str_extract(clust.enhancers_fin$co, "(?<=:)\\d+(?=-)")), 
+  end = as.numeric(str_extract(clust.enhancers_fin$co,"(?<=-)\\d+")))
+
+clust.enhancers_fin_gr <- GRanges(seqnames = clust.enhancers_fin$chr,
+    ranges = IRanges(start = clust.enhancers_fin$start, end = clust.enhancers_fin$end), Name = clust.enhancers_fin$cluster)
+
+overlaps <- findOverlaps(gr_merged, clust.enhancers_fin_gr)
+overlapping <- data.frame(clust.enhancers_fin_gr[subjectHits(overlaps)])
+
+overlapping_met <- data.frame(gr_merged[queryHits(overlaps)])
+overlapping_met$cluster <- overlapping$Name
+
+# ensure it's a data.table
+setDT(overlapping_met)
+setDT(metdata)
+
+# keep only IDs that actually exist as columns
+valid_ids <- metdata$ID[metdata$ID %in% colnames(overlapping_met)]
+# subset metadata
+met_sub <- metdata[ID %in% valid_ids]
+
+# loop over each age and compute row-wise median
+for (age in unique(met_sub$Age)) {
+  cols <- met_sub[Age == age, ID]
+  overlapping_met[, paste0("age", age) := apply(.SD, 1, median, na.rm = TRUE), .SDcols = cols]
+}
+
+overlapping_met <- overlapping_met[, c("cluster", "age53", "age51", "age34", "age3")]
+
+plot.data <- overlapping_met %>%
+  pivot_longer(
+    cols = -cluster,
+    names_to = "age",
+    values_to = "mean.score",
+    values_drop_na = TRUE) %>% mutate(
+    age_cat = as.numeric(gsub("age", "", age)),
+    age_cat = factor(age_cat, levels = sort(unique(age_cat))),
+    cluster = factor(cluster, levels = paste0("C", 1:13)))
+
+# plotting
+plt <- ggplot(plot.data, aes(x = mean.score, y = age_cat, height = ..density..)) + 
+  geom_density_ridges(stat = "density", trim = TRUE, alpha = 0.8, scale = 2) +
+  facet_wrap(~cluster, ncol = 13) +
+  scale_x_continuous(limits = c(0, 1)) +
+  theme_minimal() + 
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", linewidth = 0.4),
+        axis.title = element_text(size = 16),
+        axis.text = element_text(size = 14),
+        axis.ticks.x = element_line(color = "black", linewidth = 0.6),
+        axis.ticks.y = element_line(color = "black", linewidth = 0.6),
+        axis.ticks.length = unit(5, "pt"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  xlab("DNAm") +
+  ylab("Age (yrs)")
+
+print(plt)
+
+#archiving
+write.csv(plot.data, "./Data/4D_Supp8.csv")
+ggsave("./Figure/4D_Supp8.png", plot = plt, width = 26, height = 3)
+
+```
+
+## Finding TF motifs in selected heart enhancer clusters using HOMER, plotting them
+
+ Here just for the clusters (1, and 3) which have statistical significant motif enrichment
+
+```{r cluster_TF_motifs, fig.width=5, fig.height=3, warning=FALSE}
+
+# #running HOMER for motif search
+# 
+# system("findMotifsGenome.pl -k1,1 -k2,2n ./data/enhancers/sorted_EnhClose_C1.bed hg38 ./data/HOMER/clusterC1 -bg ./data/DE_enh_all.bed")
+# system("findMotifsGenome.pl -k1,1 -k2,2n ./data/enhancers/sorted_EnhOpen_C3.bed hg38 ./data/HOMER/clusterC3 -bg ./data/DE_enh_all.bed")
+
+#-------------------------------------------------------------------------------
+
+# making consensus motifs for plotting the top enriched motif
+
+# ------------------------------------------------------------
+# Read a HOMER .motif file into a position x base matrix.
+# HOMER files have one header line starting with ">", then one
+# row per position with tab-separated A, C, G, T probabilities.
+# ------------------------------------------------------------
+read_homer_motif <- function(file) {
+  lines <- readLines(file)
+  
+  # find where numeric matrix starts (after header)
+  mat_lines <- lines[grepl("^[0-9]", lines)]
+  
+  mat <- do.call(rbind, lapply(mat_lines, function(x) {
+    as.numeric(strsplit(x, "\t")[[1]])
+  }))
+  
+  colnames(mat) <- c("A", "C", "G", "T")
+  return(mat)
+}
+
+# ------------------------------------------------------------
+# Reverse-complement a PWM: reverse the position order and swap
+# the bases (A<->T, C<->G), so motifs reported on the opposite
+# strand can be matched to the reference.
+# ------------------------------------------------------------
+reverse_complement_pwm <- function(pwm) {
+  pwm_rc <- pwm[nrow(pwm):1, c("T","G","C","A")]
+  colnames(pwm_rc) <- c("A","C","G","T")
+  return(pwm_rc)}
+
+# ------------------------------------------------------------
+# Align a query motif to a reference motif.
+# Tries both strands and offsets of -5 to +5 positions, scores
+# each placement by how well it overlaps the reference, and
+# returns the best-scoring version, trimmed or padded to the
+# reference's length.
+# ------------------------------------------------------------
+align_to_reference <- function(ref, query) {
+  best_score <- -Inf
+  best_mat <- NULL
+  
+  for (orientation in list(query, reverse_complement_pwm(query))) {
+    for (shift in -5:5) {
+      padded <- matrix(0.25, nrow = nrow(ref), ncol = 4)
+      colnames(padded) <- colnames(ref)
+      
+      idx <- (1:nrow(ref)) + shift
+      valid <- which(idx > 0 & idx <= nrow(orientation))
+      
+      padded[valid, ] <- orientation[idx[valid], ]
+      
+      score <- sum(ref * padded)
+      
+      if (score > best_score) {
+        best_score <- score
+        best_mat <- padded
+      }
+    }
+  }
+  
+  return(best_mat)
+}
+
+#-------------------------------------------------------------------------------
+
+# for cluster 1
+# finding significant number of motifs
+C1_motifs <- read.table("./data/HOMER/clusterC1/knownResults.txt",
+  header = TRUE, sep = "\t", fill = TRUE, quote = "", comment.char = "", check.names = FALSE)
+no_sig <- nrow(C1_motifs[C1_motifs$`q-value (Benjamini)` < 0.05, ])
+
+files <- file.path("./data/HOMER/clusterC1/knownResults/", paste0("known", 1:no_sig, ".motif"))
+motif_list <- lapply(files, read_homer_motif)
+
+# Use the top-ranked motif as the alignment reference
+ref <- motif_list[[1]]
+
+# Align every motif (including the reference itself) to the reference
+aligned <- lapply(motif_list, function(m) {align_to_reference(ref, m)})
+
+# Average the aligned PWMs position by position into one consensus
+consensus_pwm <- Reduce("+", aligned) / length(aligned)
+
+# ggseqlogo expects bases as rows and positions as columns, so transpose
+pfm <- t(consensus_pwm)
+rownames(pfm) <- c("A", "C", "G", "T")
+print(ggseqlogo(pfm))
+
+#archiving
+write.csv(pfm, "./Data/4E_1.csv")
+png("./Figure/4E_1.png", width=5, height = 2, units = "in", res = 300)
+ggseqlogo(pfm)
+dev.off()
+
+#-------------------------------
+
+# for cluster 3
+C3_motifs <- read.table("./data/HOMER/clusterC3/knownResults.txt",
+  header = TRUE, sep = "\t", fill = TRUE, quote = "", comment.char = "", check.names = FALSE)
+no_sig <- nrow(C3_motifs[C3_motifs$`q-value (Benjamini)` < 0.05, ])
+
+files <- file.path("./data/HOMER/clusterC3/knownResults/", paste0("known", 1:no_sig, ".motif"))
+motif_list <- lapply(files, read_homer_motif)
+
+ref <- motif_list[[1]]
+
+aligned <- lapply(motif_list, function(m) {align_to_reference(ref, m)})
+
+consensus_pwm <- Reduce("+", aligned) / length(aligned)
+
+pfm <- t(consensus_pwm)
+rownames(pfm) <- c("A", "C", "G", "T")
+print(ggseqlogo(pfm))
+
+#archiving
+write.csv(pfm, "./Data/4E_2.csv")
+png("./Figure/4E_2.png", width=5, height = 2, units = "in", res = 300)
+ggseqlogo(pfm)
+dev.off()
+
+#-------------------------------------------------------------------------------
+
+#for all motifs enriched in clusters
+
+# loading C1 data structure from HOMER output
+C1_motifs <- C1_motifs %>% mutate(Motif_family = str_extract(`Motif Name`, "(?<=\\().*?(?=\\))"))
+C1_motifs <- as.data.frame(C1_motifs)
+C1_motifs$cat <- "C1"
+colnames(C1_motifs) <- c("Motif Name", "Consensus", "P-value", "Log P-value","q-value (Benjamini)", "Target Sequences with Motif", "% of Target Sequences with Motif","of Background Sequences with Motif","% of Background Sequences with Motif","Motif_family", "cat")
+
+C3_motifs <- C3_motifs %>% mutate(Motif_family = str_extract(`Motif Name`, "(?<=\\().*?(?=\\))"))
+C3_motifs <- as.data.frame(C3_motifs)
+C3_motifs$cat <- "C3"
+colnames(C3_motifs) <- c("Motif Name", "Consensus", "P-value", "Log P-value","q-value (Benjamini)", "Target Sequences with Motif", "% of Target Sequences with Motif","of Background Sequences with Motif","% of Background Sequences with Motif","Motif_family", "cat")
+
+C1_C2_motifs <- rbind(C1_motifs, C3_motifs)
+C1_C2_motifs$Motif_short <- sub("\\(.*", "", C1_C2_motifs$`Motif Name`)
+
+top10_families <- C1_C2_motifs %>% arrange(`Log P-value`) %>%  distinct(Motif_family) %>%  slice_head(n = 10) %>%  pull(Motif_family)
+
+plt <- C1_C2_motifs %>% filter(Motif_family %in% top10_families) %>%
+  mutate(Motif_family = factor(Motif_family, levels = top10_families),
+    # color only significant points
+    sig_cat = ifelse(`Log P-value` < -6.879, as.character(cat), NA),
+    # label only significant AND bZIP/ETS
+    label = ifelse(`Log P-value` < -6.879 & Motif_family %in% c("bZIP", "ETS"), as.character(Motif_short), NA)) %>%
+  ggplot(aes(x = Motif_family, y = `Log P-value`)) +
+  geom_point(aes(color = sig_cat), size = 2) +
+  geom_text_repel(aes(label = label), na.rm = TRUE,
+                  size = 3, max.overlaps = Inf) +
+  geom_hline(yintercept = -6.879, linetype = "dashed", color = "red") +
+  scale_y_reverse() +
+  theme_classic() +
+  labs(x = "Motif Family", y = "Log P-value", color = "Category") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 14),
+    axis.text.y = element_text(size = 14),
+    axis.title.x = element_text(size = 16),
+    axis.title.y = element_text(size = 16),
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 14))
+print(plt)
+
+#archiving
+write.csv(C1_C2_motifs, "./Data/Supp_12.csv")
+ggsave("./Figure/Supp_12.png", plt, width = 8, height = 5)
+
+```
+
+## The distance of each selected enhancer clusters to the nearest TSS, and clusters chromHMM chromatin annotations 
+
+```{r explaining-clusters, fig.width=6, fig.height=5}
+
+# reading the clusters to combine in a data structure
+directory <- "./data/enhancers/"
+all_clusters <- list()
+n_done <- 0
+
+for (i in 1:5) {
+
+  cl <- read_tsv(paste0(directory, "run", i, "/Clusters_Objects.tsv"),
+                 col_types = cols(.default = "c"))
+  k  <- ncol(cl)
+  colnames(cl) <- paste0("C", n_done + seq_len(k))   # cumulative, no overlap
+
+  cl <- cl %>% pivot_longer(everything(), names_to = "cluster", values_to = "co") %>%
+    filter(!is.na(co), co != "Genes")
+
+  all_clusters[[i]] <- cl
+  n_done <- n_done + k
+}
+
+# getting the zscores for clustered enhancers from clust
+zscores.data1 <- read_tsv("./data/enhancers/run1/Processed_Data/enh_to_cluster_run1.txt_processed.tsv")
+zscores.data2 <- read_tsv("./data/enhancers/run2/Processed_Data/enh_to_cluster_run2.txt_processed.tsv")
+zscores.data3 <- read_tsv("./data/enhancers/run3/Processed_Data/enh_to_cluster_run3.txt_processed.tsv")
+zscores.data4 <- read_tsv("./data/enhancers/run4/Processed_Data/enh_to_cluster_run4.txt_processed.tsv")
+zscores.data5 <- read_tsv("./data/enhancers/run5/Processed_Data/enh_to_cluster_run5.txt_processed.tsv")
+
+#merging the zscores with cluster information
+clust_m1 <- merge(zscores.data1, all_clusters[[1]], by.x = "Genes", by.y = "co")
+clust_m2 <- merge(zscores.data2, all_clusters[[2]], by.x = "Genes", by.y = "co")
+clust_m3 <- merge(zscores.data3, all_clusters[[3]], by.x = "Genes", by.y = "co")
+clust_m4 <- merge(zscores.data4, all_clusters[[4]], by.x = "Genes", by.y = "co")
+clust_m5 <- merge(zscores.data5, all_clusters[[5]], by.x = "Genes", by.y = "co")
+clust_m <- rbind(clust_m1, clust_m2, clust_m3, clust_m4, clust_m5)
+# write.csv(clust_m, "./data/clust_heart_enh.csv", row.names = FALSE)
+
+#looking at the most abundant chromatin within cluster
+clust_m <- rbind(clust_m1, clust_m2, clust_m3, clust_m4, clust_m5)
+clust_m_sub <- clust_m[, c("Genes", "cluster")]
+clust_gr <- clust_m_sub %>%
+  separate(Genes, into = c("chr", "pos"), sep = ":", remove = FALSE) %>%
+  separate(pos, into = c("start", "end"), sep = "-", convert = TRUE) %>%
+  mutate(chr = as.character(chr),
+    start = as.numeric(start),
+    end = as.numeric(end),
+    cluster = as.character(cluster))
+clust_gr <- GRanges(seqnames = clust_gr$chr,
+  ranges = IRanges(start = clust_gr$start, end = clust_gr$end),
+  cluster = clust_gr$cluster)
+
+# loading chromHMM annotation
+chrom.hmm.gr <- readRDS("./data/chrom.hmm.gr.rds")
+
+# intersecting
+hits <- findOverlaps(clust_gr, chrom.hmm.gr, ignore.strand=FALSE)
+
+# compute overlap width
+ov <- width(pintersect(clust_gr[queryHits(hits)],
+    chrom.hmm.gr[subjectHits(hits)]))
+
+hit_df <- data.frame(q = queryHits(hits),   # gr2
+  s = subjectHits(hits), # gr1
+  ov = ov)
+
+# keep only the biggest overlap per gr2 region
+best_hits <- hit_df[unlist(tapply(seq_len(nrow(hit_df)), hit_df$q,
+                function(i) i[which.max(hit_df$ov[i])])),]
+
+overlapping_states <- as.data.frame(chrom.hmm.gr)[best_hits$s, ]
+temp <- as.data.frame(clust_gr)[best_hits$q, ]
+overlapping_states$cluster <- temp$cluster
+
+total_unique_states_df <- as.data.frame(table(overlapping_states$state_type,  overlapping_states$cluster))
+colnames(total_unique_states_df) <- c("state_type", "cluster", "count")
+
+#removing enh categories
+total_unique_states_df <- total_unique_states_df[!total_unique_states_df$state_type %in% c("EnhA", "EnhWk", "TxEnh"), ]
+
+df_prop <- total_unique_states_df %>% group_by(cluster) %>%  mutate(prop = count / sum(count))
+
+mat <- df_prop %>%  dplyr::select(cluster, state_type, prop) %>%
+  tidyr::pivot_wider(names_from = state_type, values_from = prop, values_fill = 0) %>%
+  tibble::column_to_rownames("cluster") %>% as.matrix()
+mat <- t(mat)
+
+# following the chromhmm looking if activating or deactivating clusters are close to TSS 
+tss_bed <- read.table("./data/TSS.bedgraph")
+
+tss_gr <- GRanges(seqnames = tss_bed$V1,
+  ranges = IRanges(start = tss_bed$V2, end = tss_bed$V3))
+
+# 1. Compute midpoint of enhancer ranges
+mid_enh <- resize(clust_gr, width = 1, fix = "center")
+
+# 2. Get TSS start positions (as width=1 ranges)
+tss_start <- resize(tss_gr, width = 1, fix = "start")
+
+# 3. Find nearest TSS for each enhancer midpoint
+hits <- nearest(mid_enh, tss_start)
+
+# 4. Compute distances
+distances <- distance(mid_enh, tss_start[hits])
+
+# 5. Combine into a dataframe
+result <- data.frame(cluster = mcols(clust_gr)$cluster,
+  tss_index = hits, distance = distances)
+
+df_summary <- result %>% group_by(cluster) %>% summarise(mean_dist = mean(distance, na.rm = TRUE))
+
+column_ha = HeatmapAnnotation(Distance.to.TSS = anno_barplot(df_summary$mean_dist))
+
+col_fun <- colorRamp2(c(min(mat), max(mat)), c("white", "#5F1415"))
+
+#rearranging mat in biological meaningful order
+mat <- mat[c("TSS", "Prom", "BivProm", "Acet", "DNase", "Tx", "TxEx", "TxWk", "ReprPC", "HET", "znf", "Quies", "GapArtf"), ]
+
+mat_heatmap <- Heatmap(as.matrix(mat), 
+               cluster_rows = FALSE, 
+               cluster_columns = TRUE,
+               name = "Proportion",
+               column_title = "Clusters",
+               column_title_side	= "bottom",
+               row_title = "State type",
+               show_column_names = TRUE,
+               show_row_names = TRUE,
+               row_names_side = "left", 
+               column_title_gp = gpar(fontsize = 10),
+               column_names_gp = gpar(fontsize = 8),
+               row_names_gp = gpar(fontsize = 8),
+               col = col_fun, bottom_annotation = column_ha)
+print(mat_heatmap)
+
+#archiving
+write.csv(mat, "./Data/Supp_11.csv")
+png("./Figure/Supp_11.png", width = 6, height = 5, units = "in", res = 300)
+draw(mat_heatmap)
+dev.off()
+
+#-------------------------------------------------------------------------------
+# plotting the two groups of enhancers, activated and deactivated ones, for their TSS distance
+result_plt <- result %>% mutate(group = case_when(
+    cluster %in% c("C1", "C10") ~ "C1_C10",
+    cluster %in% c("C2", "C3", "C6") ~ "C2_C3_C6",
+    TRUE ~ NA_character_)) %>% filter(!is.na(group))
+
+plt <- ggplot(result_plt, aes(x = group, y = distance, fill = group)) +
+  geom_violin(trim = FALSE, alpha = 0.6, color = NA) +
+  geom_boxplot(width = 0.15, alpha = 0.9) +
+  stat_compare_means(method = "wilcox.test") +
+  theme_classic() +
+  labs(x = "", y = "Distance to TSS (bp)") +
+  scale_fill_manual(values = c("C1_C10" = "#ff7f0e", "C2_C3_C6" = "#9E9E9E")) +
+  theme(legend.position = "none") + theme(axis.title = element_text(size = 12),
+    axis.text = element_text(size = 11))
+print(plt)
+
+#archiving
+write.csv(result_plt, "./Data/Supp_10.csv")
+ggsave("./Figure/Supp_10.png", plot = plt, width = 4, height = 3)
+
+```
+
+## AP-1 story relevance
+
+- Before: ./Helper_scripts/snATAC_analysis.sh to pre-process the ATAC-seq profiles (Removing blacklisted regions --> peak calling --> extending, merging the peaks)
+- peaks_filtered.bed, universal_peaks.saf not provided for size reasons
+
+```{r AP1-story, fig.width=8, fig.height=5}
+
+# # reading peaks
+# peaks <- read.table("/peaks_filtered.bed", header = FALSE)
+# peaks <- peaks[, c(1:3)]
+# colnames(peaks) <- c("Chr", "Start", "End")
+# 
+# # create SAF format
+# saf <- data.frame(GeneID = paste0("peak_", seq_len(nrow(peaks))), Chr = peaks$Chr, Start = peaks$Start, End = peaks$End, Strand = "*")
+# 
+# write.table(saf, file = "/universal_peaks.saf", sep = "\t", quote = FALSE, row.names = FALSE)
+# 
+# #----------------------------------------------
+# 
+# # counting reads from BAMs
+# bam_files <- list.files(path = "/", pattern = "\\.blacklisted\\.bam$", full.names = TRUE)
+# 
+# fc <- featureCounts(files = bam_files, 
+#                     annot.ext = "/universal_peaks.saf", 
+#                     isPairedEnd = TRUE, allowMultiOverlap = TRUE)
+# counts_matrix <- fc$counts
+# 
+# # filtering of peaks where counts are less than 1 CPM
+# lib_sizes <- colSums(counts_matrix)
+# cpm_mat <- t(t(counts_matrix) / lib_sizes * 1e6)
+# keep <- rowSums(cpm_mat >= 1) >= 1
+# filtered_counts <- counts_matrix[keep, ]
+# 
+# # differential analysis with DESeq2
+# colData <- data.frame(row.names = colnames(filtered_counts), condition = c(rep("O", 3), rep("Y", 2), rep("O", 1), rep("Y", 2)))
+# 
+# dds <- DESeqDataSetFromMatrix(countData = as.matrix(filtered_counts), colData = colData, design = ~ condition)
+# dds <- DESeq(dds)
+# dds <- as.data.frame(results(dds))
+# write.csv(dds, "./data/differential_peaks.csv")
+# 
+# dds <- read.csv("./data/differential_peaks.csv")
+# dds <- dds %>% column_to_rownames("X")
+# 
+# # filtering for differential regions
+# dds_fil <- dds[dds$padj <= 0.05, ]
+# dds_fil_closing <- dds_fil[dds_fil$log2FoldChange > 0, ]
+# dds_fil_opening <- dds_fil[dds_fil$log2FoldChange < 0, ]
+# 
+# anno <- read.table("/universal_peaks.saf")
+# colnames(anno) <- anno[1, ]
+# anno <- anno[-1, ]
+# 
+# # creating tables for opening, closing and all other regions for motif analysis
+# closing_regions <- anno[anno$GeneID %in% rownames(dds_fil_closing), ]
+# opening_regions <- anno[anno$GeneID %in% rownames(dds_fil_opening), ]
+# bg <- anno[anno$GeneID %in% rownames(dds), ]
+# 
+# write.table(closing_regions[, c("Chr", "Start", "End")], "./data/Closing_chromatin_snATAC.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+# 
+# write.table(opening_regions[, c("Chr", "Start", "End")], "./data/Opening_chromatin_snATAC.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+# 
+# write.table(bg[, c("Chr", "Start", "End")], "./data/bg_chromatin_snATAC.bed",
+#               sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+#-------------------------------------------------------------------------------
+
+#HOMER motif enrichment
+
+# system("sort -k1,1 -k2,2n ./data/Closing_chromatin_snATAC.bed > ./data/enhancers/sorted_Closing_chromatin_snATAC.bed")
+# system("sort -k1,1 -k2,2n ./data/Opening_chromatin_snATAC.bed > ./data/enhancers/sorted_Opening_chromatin_snATAC.bed")
+# system("sort -k1,1 -k2,2n ./data/bg_chromatin_snATAC.bed > ./data/enhancers/sorted_bg_chromatin_snATAC.bed")
+# 
+# system("findMotifsGenome.pl -k1,1 -k2,2n ./data/enhancers/sorted_Closing_chromatin_snATAC.bed hg38 ./data/HOMER/closing_snATAC -bg ./data/sorted_bg_chromatin_snATAC.bed")
+# system("findMotifsGenome.pl -k1,1 -k2,2n ./data/enhancers/Opening_chromatin_snATAC.bed hg38 ./data/HOMER/opening_snATAC -bg ./data/sorted_bg_chromatin_snATAC.bed")
+
+#-------------------------------------------------------------------------------
+
+#plotting a volcano plot for differential regions
+
+dds <- read.csv("./data/differential_peaks.csv")
+dds <- dds %>% column_to_rownames("X")
+
+dds$Differential <- "Not significant"
+dds$Differential[dds$log2FoldChange > 0 & dds$padj < 0.05] <- "Closing"
+dds$Differential[dds$log2FoldChange < -0 & dds$padj < 0.05] <- "Opening"
+
+plt <- ggplot(data = dds, aes(x = log2FoldChange, y = -log10(padj), col = Differential)) +
+  geom_vline(xintercept = 0, col = "black", linetype = 'dashed') +
+  geom_hline(yintercept = -log10(0.05), col = "black", linetype = 'dashed') + 
+  geom_point_rast(size = 3, raster.dpi = 300) +  
+  scale_color_manual(values = c("#2400D9", "gray", "#A60021"), 
+                     labels = c("Closing", "Not significant", "Opening")) + 
+  # coord_cartesian(ylim = c(0, 8), xlim = c(-5, 5)) + 
+  labs(x = expression("log2FC"), y = expression("-log10Q-Value")) + 
+  scale_x_continuous(breaks = seq(-4, 4, 2)) + 
+  ggtitle('DARs_aging_human_heart') + 
+  theme(axis.title = element_text(size = 20),  
+        axis.text = element_text(size = 16),   
+        panel.background = element_rect(fill = "white"),
+        axis.line = element_line(color = "black", linewidth = 1))
+print(plt)
+
+#archiving
+write.csv(dds, "./Data/Supp_14.csv")
+ggsave("./Figure/Supp_14.png", plt, width = 8, height = 5)
+
+#-------------------------------------------------------------------------------
+
+#plotting closing motifs
+
+closing_motifs <- read.table("./data/HOMER/closing_snATAC/knownResults.txt",
+  header = TRUE, sep = "\t", fill = TRUE, quote = "", comment.char = "", check.names = FALSE)
+
+#particularly the AP1 TF motifs
+ap1_motifs <- c("Jun-AP1", "Fosl2", "Fra2", "Fos", "Fra1", "AP-1", "JunB", "BATF", "c-Jun-CRE", "JunD", "Atf3")
+
+closing_motifs <- closing_motifs %>% mutate(Motif_family = str_extract(`Motif Name`, "(?<=\\().*?(?=\\))"))
+closing_motifs <- closing_motifs %>% mutate(TF = str_extract(`Motif Name`, "^[^\\(]+"), is_AP1 = TF %in% ap1_motifs)
+closing_motifs <- as.data.frame(closing_motifs) 
+
+top10_families <- closing_motifs %>% arrange(`Log P-value`) %>%  distinct(Motif_family) %>%  slice_head(n = 10) %>%  pull(Motif_family)
+
+plt <- closing_motifs %>%
+  filter(Motif_family %in% top10_families) %>%
+  mutate(Motif_family = factor(Motif_family, levels = top10_families)) %>%
+  ggplot(aes(x = Motif_family, y = `Log P-value`, color = is_AP1)) +
+  geom_point(size = 3) +
+  geom_hline(yintercept = -6.879, linetype = "dashed", color = "red") +
+  scale_y_reverse() +
+  scale_color_manual(values = c("FALSE" = "black", "TRUE" = "red")) +
+  theme_classic() +
+  labs(x = "Motif Family", y = "Log P-value", color = "AP-1") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 14),
+    axis.text.y = element_text(size = 14),
+    axis.title.x = element_text(size = 16),
+    axis.title.y = element_text(size = 16),
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 14))
+print(plt)
+
+#archiving
+write.csv(closing_motifs, "./Data/Supp_15.csv")
+ggsave("./Figure/Supp_15.png", plt, width = 8, height = 5)
+
+```
+
+## Creating a TPM gene-expression table from ENCODE processed aging heart datasets
+
+```{r TPM-table, eval = FALSE}
+
+# Folder containing your .tsv files
+folder <- "/"
+# List all .tsv files
+files <- list.files(folder, pattern = "\\.tsv$", full.names = TRUE)
+# Function to read required columns and rename TPM column to filename
+read_tsv_file <- function(f) {
+  df <- readr::read_tsv(f, show_col_types = FALSE) %>%
+    dplyr::select(gene_id, TPM)
+  
+  # Rename TPM column to base filename
+  colnames(df)[2] <- tools::file_path_sans_ext(basename(f))
+  return(df)
+}
+# Read and merge all files by "gene_id"
+merged_df <- purrr::reduce(lapply(files, read_tsv_file), full_join, by = "gene_id")
+
+# ---- Step 0: starting point ----
+# assume your table is named `merged_df` and gene_id is a character column
+# if not, ensure:
+merged_df <- as_tibble(merged_df)
+merged_df$gene_id <- as.character(merged_df$gene_id)
+
+# ---- Step 1: clean IDs (remove ENSG versions and PAR suffix) ----
+clean_ids <- merged_df %>%
+  mutate(.clean_id = gene_id %>%
+           gsub("\\.\\d+$", "", .) %>%        # remove version suffix like .14
+           gsub("_PAR_Y$", "", ., ignore.case = TRUE) %>%
+           trimws())
+
+# ---- Step 2: detect Ensembl vs Entrez-like IDs ----
+clean_ids <- clean_ids %>%
+  mutate(
+    .is_ensembl = grepl("^ENSG", .clean_id, ignore.case = FALSE),
+    .is_entrez  = grepl("^[0-9]+$", .clean_id) & !.is_ensembl
+  )
+
+# ---- Step 3: map Ensembl IDs -> HGNC using biomaRt ----
+ensembl_ids <- unique(clean_ids$.clean_id[clean_ids$.is_ensembl])
+ens_map <- tibble(.clean_id = character(), hgnc_symbol = character())
+if(length(ensembl_ids) > 0) {
+  mart <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+  ens_df <- getBM(
+    attributes = c("ensembl_gene_id", "hgnc_symbol"),
+    filters = "ensembl_gene_id",
+    values = ensembl_ids,
+    mart = mart
+  )
+  ens_map <- ens_df %>%
+    as_tibble() %>%
+    clusterProfiler::rename(.clean_id = ensembl_gene_id, hgnc_symbol = hgnc_symbol)
+}
+
+# ---- Step 4: map Entrez IDs -> HGNC using org.Hs.eg.db ----
+entrez_ids <- unique(clean_ids$.clean_id[clean_ids$.is_entrez])
+ent_map <- tibble(.clean_id = character(), hgnc_symbol = character())
+if(length(entrez_ids) > 0) {
+  ent_df <- AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys = entrez_ids,
+    columns = c("SYMBOL"),
+    keytype = "ENTREZID")
+  # select returns columns: ENTREZID and SYMBOL
+  ent_map <- ent_df %>%
+    as_tibble() %>%
+    clusterProfiler::rename(.clean_id = ENTREZID, hgnc_symbol = SYMBOL)}
+
+# ---- Step 5: combine mappings and attach back to original table ----
+all_map <- bind_rows(ens_map, ent_map) %>% distinct(.clean_id, .keep_all = TRUE)
+
+merged_df_mapped <- clean_ids %>%
+  dplyr::left_join(all_map, by = ".clean_id") %>%
+  dplyr::mutate(hgnc_symbol = ifelse(is.na(hgnc_symbol), NA_character_, hgnc_symbol)) %>%
+  dplyr::select(gene_id, hgnc_symbol, dplyr::everything(),
+                -dplyr::starts_with(".clean"),
+                -dplyr::starts_with(".is_"))
+merged_df_mapped <- merged_df_mapped %>% filter(!is.na(hgnc_symbol), hgnc_symbol != "")
+
+write.csv(merged_df_mapped, "./data/merged_TPM.csv")
+
+```
+
+## Expression profiles of selected TFs in aging human heart - including AP1 TFs
+
+```{r TF-aging-heart-expression, fig.width=5, fig.height=4}
+
+# candidates to look for aging expression changes
+TFs <- toupper(c("ZEB2", "HOXA10", "EGR", "MEF2c", "HAND2", "Jun-AP1", "Fosl2", "Fra2", "Fos", "Fra1", "AP-1", "JunB", "BATF", "c-Jun-CRE", "JunD", "Atf3", "ELF5", "ELF3", "EHF", "EGR", "ETV2", "ETS1"))
+
+#looking at expression of genes which are enriched in enhancer clusters
+encode_exp <- as.data.frame(fread("./data/merged_TPM.csv"))
+encode_exp_metadat <- read.csv("./data/RNAseq_metadat.csv")
+encode_exp_metadat$age_cat <- as.integer(factor(encode_exp_metadat$Age))
+
+#filtering for genes and samples
+encode_exp <- as.data.frame(encode_exp[toupper(encode_exp$hgnc_symbol) %in% TFs, c("hgnc_symbol", encode_exp_metadat$ID)])
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp$hgnc_symbol <- NULL
+
+#aggregating values in time points
+encode_exp <- rbind(agg = encode_exp_metadat$age_cat, encode_exp)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp %>% group_by(agg) %>%  summarise_all(mean, na.rm = TRUE)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp[-1, ]
+
+#removing outlier time points
+remove <- -c(2,3,4,6,8,9,10)
+encode_exp <- encode_exp[, remove]
+age <- unique(encode_exp_metadat$Age)[remove]
+
+#converting into zscores
+encode_exp <- encode_exp[rowSums(encode_exp != 0) > 0, ]
+encode_exp <- t(apply(encode_exp, 1, function(x) {(x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)}))
+
+# ordering rows as TF categories
+encode_exp <- encode_exp[c("ATF3", "BATF", "FOS", "FOSL2", "JUNB", "JUND", "HAND2", "HOXA10", "MEF2C", "ZEB2", "ETV2", "ETS1", "EHF", "ELF3"), ]
+anno <- c(rep("AP1", times = 6), rep("Others", times = 4), rep("ETS", times = 4))
+
+# original color coding
+meta.enh <- read.csv("./data/sample_metadata.csv")
+rng     <- range(meta.enh$Age, na.rm = TRUE)
+brks    <- rng[1] + diff(rng) * c(0, .5, .75, .9, 1)
+age_colors <- colorRamp2(brks, c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D"))
+
+#column and row annotations
+ha_column <- HeatmapAnnotation(Age = sort(age), col = list(Age = age_colors))
+ha_row <- rowAnnotation(TF = anno, col = list(TF = c(Others = "#99700F", AP1 = "#710F99", ETS = "#990F20")))
+
+col_fun_gene <- colorRamp2(c(min(encode_exp), 0, max(encode_exp)), c("#002F70", "white", "#5F1415"))
+
+encode_exp_heatmap <- Heatmap(as.matrix(encode_exp), 
+               cluster_rows = TRUE, 
+               cluster_columns = FALSE,
+               name = "zscores",
+               column_title = "Aging -->",
+               column_title_side	= "bottom",
+               row_title = "",
+               show_column_names = FALSE,
+               show_row_names = TRUE,
+               row_names_side = "left",
+               column_title_gp = gpar(fontsize = 17),
+               row_names_gp = gpar(fontsize = 8),
+               top_annotation = ha_column, right_annotation = ha_row,
+               col = col_fun_gene)
+
+#archiving
+write.csv(encode_exp, "./Data/Supp_13.csv")
+png("./Figure/Supp_13.png", width=5, height = 4, units = "in", res = 300)
+draw(encode_exp_heatmap)
+dev.off()
+
+```
+
+## Correlating enhancer activity change with their respective gene target expression change
+
+- HOLY1.bed from (https://www.biorxiv.org/content/10.1101/2023.11.09.563812v1.full), merged all thresholded connections
+- For ID conversion GRCh38.fa.diego.bed from GRCh38_v106.
+- HOLY1.bed, GRCh38.fa.diego.bed not provided for size reasons.
+
+```{r enhancer-gene_activity-expression, fig.width=7, fig.height=4, warning=FALSE}
+
+# #loading all enhancers
+# all_enh_bed <- fread("./data/filtered_pred_enh.bed")
+# all_enh_bed$ID <- paste0(all_enh_bed$V1, ":", all_enh_bed$V2, "-", all_enh_bed$V3)
+# all_enh_bed_enh_gr <- GRanges(seqnames = all_enh_bed$V1, 
+#                               ranges = IRanges(start = as.numeric(all_enh_bed$V2), end = as.numeric(all_enh_bed$V3)), ID = all_enh_bed$ID)
+# 
+# #encode re2g gene connections
+# encode_retg <- read.table("./data/HOLY1.bed")
+# encode_retg <- encode_retg %>% filter(grepl("heart", V6, ignore.case = TRUE))
+# encode_retg_gr <- GRanges(seqnames = encode_retg$V1, 
+#                           ranges = IRanges(start = encode_retg$V2, end = encode_retg$V3), genes = encode_retg$V5)
+# 
+# #overlap analysis
+# overlaps <- findOverlaps(encode_retg_gr, all_enh_bed_enh_gr)
+# encode_enh_gr <- as.data.frame(encode_retg_gr[queryHits(overlaps)])
+# temp <- as.data.frame(all_enh_bed_enh_gr[subjectHits(overlaps)])
+# encode_enh_gr$ID <- temp$ID
+# encode_enh_gr <- unique(encode_enh_gr)
+# gen_enh <- encode_enh_gr[, c("genes", "ID")]
+# 
+# # expanding genomic coordinates
+# gen_enh <- gen_enh %>%  mutate(chr = str_extract(gen_enh$ID, "^chr[^:]+"), 
+#                                start = as.numeric(str_extract(gen_enh$ID, "(?<=:)\\d+(?=-)")), 
+#                                end = as.numeric(str_extract(gen_enh$ID,"(?<=-)\\d+")))
+# 
+# #Gene ID conversion 
+# table <- read.table("./data/GRCh38.fa.diego.bed")
+# table <- table %>% separate_wider_delim(V4, delim = ";", names = c("type", "ensembl_gene_id", "hgnc_symbol"))
+# gen_enh_names <- table[, c("ensembl_gene_id", "hgnc_symbol")]
+# gen_enh_names <- merge(gen_enh_names, gen_enh, by.x = "ensembl_gene_id", by.y = "genes")
+# write.csv(gen_enh_names, "./data/gen_enh_names.csv", row.names = FALSE)
+
+gen_enh_names <- read.csv("./data/gen_enh_names.csv")
+
+#encode expression data
+encode_exp <- as.data.frame(fread("./data/merged_TPM.csv"))
+encode_exp_metadat <- read.csv("./data/RNAseq_metadat.csv")
+encode_exp_metadat$age_cat <- as.integer(factor(encode_exp_metadat$Age))
+encode_exp <- encode_exp[, c("hgnc_symbol", encode_exp_metadat$ID)]
+
+## filtering for genes expressed in heart above a certain threshold
+heart_genes <- encode_exp$hgnc_symbol[apply(encode_exp[, -1], 1, mean) > 10]
+gen_enh_names <- gen_enh_names[gen_enh_names$hgnc_symbol %in% heart_genes, ]
+
+# filtering selected genes, and collapsing genes that are repeated
+encode_exp <- encode_exp[encode_exp$hgnc_symbol %in% gen_enh_names$hgnc_symbol, ]
+encode_exp <- encode_exp %>% group_by(hgnc_symbol) %>% summarise_all(median, na.rm = TRUE)
+encode_exp <- as.data.frame(encode_exp)
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp <- encode_exp[, -1]
+
+#aggregating values in time points
+encode_exp <- rbind(agg = encode_exp_metadat$age_cat, encode_exp)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp %>% group_by(agg) %>% summarise_all(mean, na.rm = TRUE)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp[-1, ]
+encode_exp$genes <- rownames(encode_exp)
+
+#enhancer activity
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+meta.enh_heart <- meta.enh[meta.enh$Tissue == "heart", ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age >= 30, ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age <= 70, ]
+meta.enh_heart$age_cat <- as.integer(factor(meta.enh_heart$Age))
+
+enhancers <- enhancers %>%  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>% column_to_rownames("enhancer")
+enhancers_heart <- enhancers[, meta.enh_heart$sample]
+enhancers_heart_diff <- enhancers_heart[gen_enh_names$ID, , drop = FALSE]
+enhancers_heart_diff <- rbind(agg = meta.enh_heart$age_cat, enhancers_heart_diff)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff %>% group_by(agg) %>%  summarise_all(median, na.rm = TRUE)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff[-1, ]
+enhancers_heart_diff$enhancers <- rownames(enhancers_heart_diff)
+
+#getting data in the same structure
+encode_exp <- gen_enh_names[, c("hgnc_symbol", "ID")] %>% left_join(encode_exp, by = c("hgnc_symbol" = "genes"))
+encode_exp <- encode_exp %>% dplyr::select(-ID)
+encode_exp$hgnc_symbol <- make.unique(encode_exp$hgnc_symbol, sep = ".")
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp$hgnc_symbol <- NULL
+
+enhancers_heart_diff <- gen_enh_names[, c("hgnc_symbol", "ID")] %>% left_join(enhancers_heart_diff, by = c("ID" = "enhancers"))
+enhancers_heart_diff <- enhancers_heart_diff %>% dplyr::select(-hgnc_symbol)
+enhancers_heart_diff$ID <- make.unique(enhancers_heart_diff$ID, sep = ".")
+rownames(enhancers_heart_diff) <- enhancers_heart_diff$ID
+enhancers_heart_diff$ID <- NULL
+
+# calculating individual connection correlations
+results_corr <- t(sapply(seq_len(nrow(enhancers_heart_diff)), function(i) {
+  x <- as.numeric(enhancers_heart_diff[i, ])
+  y <- as.numeric(encode_exp[i, ])
+  test <- cor.test(x, y, method = "spearman")
+  c(cor = test$estimate, pval = test$p.value)}))
+
+results_corr <- as.data.frame(results_corr)
+results_corr$ID <- rownames(enhancers_heart_diff)
+results_corr$Gene <- rownames(encode_exp)
+results_corr$Gene <- sub("\\..*", "", results_corr$Gene)
+
+# getting differential enhancer annotation
+enh_lin_heart <- read.csv("./data/Global_DE_volcano_without.csv")$X
+
+# splitting correlation table into differential and non-differential enhancer connections
+gen_enh_names_DE <- as.data.frame(results_corr[results_corr$ID %in% enh_lin_heart, ])
+gen_enh_names_else <- as.data.frame(results_corr[!results_corr$ID %in% enh_lin_heart, ])
+# write.csv(gen_enh_names_DE, "./data/DEenh_target.csv", row.names = FALSE)
+
+df <- data.frame(value = c(as.numeric(gen_enh_names_DE$cor.rho), as.numeric(gen_enh_names_else$cor.rho)),
+                 group = factor(c(rep("AEs", nrow(gen_enh_names_DE)), rep("Others", nrow(gen_enh_names_else)))))
+
+# Create y-positions for two groups
+df_plot <- df %>% mutate(ymin = case_when(group == "AEs" ~ 1.20, group == "Others" ~ 1.25), ymax = ymin + 0.05)
+
+plt <- ggplot(df_plot, aes(x = value, color = group, fill = group)) +
+  geom_density(alpha = 0.3, linewidth = 0.6) +
+  # custom "rug" with separated levels
+  geom_segment(data = df_plot, aes(x = value, xend = value, y = ymin, yend = ymax, color = group),
+               inherit.aes = FALSE, alpha = 0.6) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "black", linewidth = 0.5) +
+  theme_classic(base_size = 16) +
+  labs(x = "Enhancer-target expression correlation", y = "Density",
+       color = "Group", fill = "Group") +
+  
+  scale_color_manual(values = c("AEs" = "#ff7f0e", "Others" = "#9E9E9E")) +
+  scale_fill_manual(values = c("AEs" = "#ff7f0e", "Others" = "#9E9E9E")) +
+    # allow drawing below 0
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(b = 30))
+
+print(plt)
+
+#archiving
+write.csv(df_plot, "./Data/5B.csv")
+ggsave("./Figure/5B.png", plot = plt, width = 7, height = 4)
+
+```
+
+## Loci plots for the strongest positively correlated connections
+
+Candidates: LMOD3, TXN2, EZH1, MAP2K2, and CIZ1
+
+```{r strongest-gene-enhancer-pairs, fig.width=12, fig.height=6}
+
+#loading heart DEEs and targets
+gen_enh_names <- read.csv("./data/DEenh_target.csv")
+
+#gene expression
+encode_exp <- as.data.frame(fread("./data/merged_TPM.csv"))
+encode_exp_metadat <- read.csv("./data/RNAseq_metadat.csv")
+encode_exp <- encode_exp[, c("hgnc_symbol", encode_exp_metadat$ID)]
+
+encode_exp <- encode_exp[encode_exp$hgnc_symbol %in% gen_enh_names$Gene, ]
+encode_exp <- encode_exp %>% group_by(hgnc_symbol) %>%  summarise_all(median, na.rm = TRUE)
+encode_exp <- as.data.frame(encode_exp)
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp <- encode_exp[, -1]
+encode_exp_metadat$age_cat <- as.integer(factor(encode_exp_metadat$Age))
+
+encode_exp <- rbind(agg = encode_exp_metadat$age_cat, encode_exp)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp %>% group_by(agg) %>%  summarise_all(mean, na.rm = TRUE)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp[-1, ]
+encode_exp <- encode_exp[gen_enh_names$Gene, ]
+
+#enhancer activity
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+meta.enh_heart <- meta.enh[meta.enh$Tissue == "heart", ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age >= 30, ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age <= 70, ]
+meta.enh_heart$age_cat <- as.integer(factor(meta.enh_heart$Age))
+
+enhancers <- enhancers %>%  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>% column_to_rownames("enhancer")
+enhancers_heart <- enhancers[, meta.enh_heart$sample]
+enhancers_heart_diff <- enhancers_heart[gen_enh_names$ID, , drop = FALSE]
+enhancers_heart_diff <- rbind(agg = meta.enh_heart$age_cat, enhancers_heart_diff)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff %>% group_by(agg) %>%  summarise_all(median, na.rm = TRUE)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff[-1, ]
+enhancers_heart_diff <- enhancers_heart_diff[gen_enh_names$ID, ]
+
+# finding strong connections (r > 0.6)
+strong_connections <- c("LMOD3", "TXN2", "EZH1", "MAP2K2", "CIZ1")
+
+# Color values are the same for every gene, so compute them once
+age_val <- aggregate(Age ~ age_cat, data = meta.enh_heart, FUN = mean)$Age
+rng  <- range(age_val, na.rm = TRUE)
+pos  <- c(0, .5, .75, .9, 1)
+cols <- c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D")
+
+make_locus_plot <- function(gene) {
+  sel <- gen_enh_names[gen_enh_names$Gene %in% gene, ]
+  exp <- encode_exp[sel$Gene, ]
+  act <- enhancers_heart_diff[sel$ID, ]
+
+  df <- data.frame(x = as.numeric(unlist(act)),
+                 y = as.numeric(unlist(exp)))
+  df$val <- age_val   # change to df$x to colour by enhancer activity
+
+  ggplot(df, aes(x, y)) +
+    geom_point(aes(color = val), size = 2) +
+    geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
+    scale_color_gradientn(colours = cols, values = pos,
+                          limits = rng, name = "Age") +
+    labs(x = "Enhancer activity", y = paste0(gene, "TPM", sep = " ")) +
+    theme_classic()}
+
+# Loci plots for the first 5 strong connections
+plots <- lapply(strong_connections, make_locus_plot)
+
+plt <- wrap_plots(plots, nrow = 3) + plot_layout(guides = "collect")   # one shared Age legend
+
+#archiving
+colnames(enhancers_heart_diff) <- paste0("activity", colnames(enhancers_heart_diff))
+colnames(encode_exp) <- paste0("expression", colnames(encode_exp))
+write.csv(cbind(enhancers_heart_diff, encode_exp), "./Data/Supp_17.csv", row.names = TRUE)
+ggsave("./Figure/Supp_17.png", plot = plt, width = 12, height = 6)
+
+```
+ 
+## DCM condition AE enhancer activity, clustering on heatmap, and plotting distinguishable clusters between DCM and healthy samples
+
+```{r DCM-enhancers, fig.width=8, fig.height=10}
+
+# DCM enhancer landscape
+HF_enh <- readRDS("./data/heart_nonENCODE_enhancers_extended_filtered_matrix.rds")
+HF_enh <- HF_enh %>% unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>%
+  column_to_rownames("enhancer")
+HF_meta.enh <- read.csv("./data/DCM_sample_metadata.csv")
+
+#removing outlier sample
+HF_meta.enh <- HF_meta.enh[-1, ]
+HF_enh <- HF_enh[, -1]
+
+# filtering for AEs
+enh_lin <- read.csv("./data/Global_DE_volcano_without.csv")$X
+HF_enh_DE <- HF_enh[enh_lin, ]
+
+# sample annotations 
+to_plot_metadata <- data.frame(Age = as.numeric(HF_meta.enh$Age), Health = factor(c(rep("Cardiomyopathy", 2), rep("Healthy", 2))),
+  Sex = factor(HF_meta.enh$Sex), sample = HF_meta.enh$IDs, stringsAsFactors = FALSE)
+
+#-------------------------------------------------------------------------------
+
+# PCA using AE enhancers
+pca.res <- prcomp(t(as.matrix(HF_enh_DE)), center = TRUE, scale = FALSE)
+percentVar <- round(100*pca.res$sdev^2 / sum(pca.res$sdev^2),1)
+
+pca.df <- data.frame(pca.res$x) %>% rownames_to_column("ID") %>% left_join(to_plot_metadata, by=c("ID"="sample"))
+
+plt <- ggplot(pca.df, aes(x=PC1,y=PC2, color=Age))+
+  geom_point(alpha=0.7,size=7)+
+  xlab(paste0("PC1: ",percentVar[1],"% variance")) +
+  ylab(paste0("PC2: ",percentVar[2],"% variance")) +
+  geom_text_repel(aes(label = Health),
+                  size = 3) +
+  labs(title = "PCA",
+       subtitle = paste("n =", nrow(HF_enh_DE))) +
+  scale_color_gradient(low="#ffcf68", high="#52102D") +
+  theme_bw() +
+  theme(legend.position = "right")
+
+#archiving
+write.csv(pca.df, "./Data/Supp_18.csv", row.names = TRUE)
+ggsave(filename = "./Figure/Supp_18.png", plot = plt, width = 6, height = 4)
+
+#-------------------------------------------------------------------------------
+
+# age color annotations 
+meta.enh <- read.csv("./data/sample_metadata.csv")
+rng     <- range(meta.enh$Age, na.rm = TRUE)
+brks    <- rng[1] + diff(rng) * c(0, .5, .75, .9, 1)
+age_colors <- colorRamp2(brks, c("#ffe9c2", "#ffcf68", "#e8794f", "#a3283f", "#52102D"))
+
+# column annotations
+cols.ca <- list(Age = age_colors, Health = c(Cardiomyopathy = "#D7263D", Healthy = "#2E86AB"))
+
+ha_column <- HeatmapAnnotation(df = to_plot_metadata %>% dplyr::select(Age, Health),
+  col = cols.ca, show_annotation_name = TRUE)
+
+# color for heatmap
+col_fun_enh <- colorRamp2(c(min(as.matrix(HF_enh_DE), na.rm = TRUE), max(as.matrix(HF_enh_DE), na.rm = TRUE)), c("white", "#90305A"))
+
+distri_ha <- Heatmap(as.matrix(HF_enh_DE),
+                     cluster_rows = TRUE,
+                     cluster_columns = TRUE,
+                     name = "Enhancer-score",
+                     column_title = "Aging DE enhancers",
+                     column_title_side = "bottom",
+                     show_column_names = FALSE,
+                     show_row_names = FALSE,
+                     column_title_gp = gpar(fontsize = 17),
+                     top_annotation = ha_column,
+                     col = col_fun_enh,
+                     na_col = "grey", row_split = 10)
+plot(distri_ha)
+
+#archiving
+write.csv(HF_enh_DE, "./Data/Supp_19.csv", row.names = TRUE)
+png("./Figure/Supp_19.png", width=8, height=10, units = "in", res = 300)
+distri_ha
+dev.off()
+
+#-------------------------------------------------------------------------------
+
+# Further sub-setting for 3 interesting clusters
+
+RO <- row_order(distri_ha)
+int_enh <- c(RO[[3]], RO[[6]], RO[[9]])
+
+mat <- as.matrix(HF_enh_DE)[int_enh, ]
+
+distri_ha <- Heatmap(mat, cluster_rows = TRUE,
+                     cluster_columns = TRUE,
+                     name = "Enhancer-score",
+                     column_title = "",
+                     column_title_side = "bottom",
+                     show_column_names = FALSE,
+                     show_row_names = FALSE,
+                     column_title_gp = gpar(fontsize = 17),
+                     row_names_gp = gpar(fontsize = 6),
+                     top_annotation = ha_column, 
+                     col = col_fun_enh,
+                     na_col = "grey", row_split = 3)
+plot(distri_ha)
+
+#archiving
+write.csv(mat, "./Data/5D.csv", row.names = TRUE)
+png("./Figure/5D.png", width=6, height=10, units = "in", res = 300)
+distri_ha
+dev.off()
+
+#writing cluster AE names 
+# RO <- row_order(distri_ha)
+# cluster_df <- do.call(rbind, lapply(seq_along(RO), function(i) {data.frame(AEs = rownames(mat)[RO[[i]]], cluster = paste0("cluster", i))}))
+# write.csv(cluster_df, "./data/DCM_clusters.csv", row.names = FALSE)
+
+```
+
+## Two myosin gene-expression with age, and gene level models from their enhancer activities to explain their gene expression change
+
+- HOLY1.bed from (https://www.biorxiv.org/content/10.1101/2023.11.09.563812v1.full), merged all thresholded connections
+- For ID conversion GRCh38.fa.diego.bed from GRCh38_v106. 
+- HOLY1.bed, GRCh38.fa.diego.bed not provided for size reasons.
+
+```{r myosin-gene_models, fig.width=6, fig.height=4}
+
+# #loading all enhancers
+# all_enh_bed <- fread("./data/filtered_pred_enh.bed")
+# all_enh_bed$ID <- paste0(all_enh_bed$V1, ":", all_enh_bed$V2, "-", all_enh_bed$V3)
+# all_enh_bed_enh_gr <- GRanges(seqnames = all_enh_bed$V1,
+#                               ranges = IRanges(start = as.numeric(all_enh_bed$V2), end = as.numeric(all_enh_bed$V3)), ID = all_enh_bed$ID)
+# 
+# #encode re2g gene connections
+# encode_retg <- read.table("./data/HOLY1.bed")
+# encode_retg <- encode_retg %>% filter(grepl("heart", V6, ignore.case = TRUE))
+# encode_retg_gr <- GRanges(seqnames = encode_retg$V1,
+#                           ranges = IRanges(start = encode_retg$V2, end = encode_retg$V3), genes = encode_retg$V5)
+# 
+# #overlap analysis
+# overlaps <- findOverlaps(encode_retg_gr, all_enh_bed_enh_gr)
+# encode_enh_gr <- as.data.frame(encode_retg_gr[queryHits(overlaps)])
+# temp <- as.data.frame(all_enh_bed_enh_gr[subjectHits(overlaps)])
+# encode_enh_gr$ID <- temp$ID
+# encode_enh_gr <- unique(encode_enh_gr)
+# gen_enh <- encode_enh_gr[, c("genes", "ID")]
+# 
+# # expanding genomic coordinates
+# gen_enh <- gen_enh %>%  mutate(chr = str_extract(gen_enh$ID, "^chr[^:]+"),
+#                                start = as.numeric(str_extract(gen_enh$ID, "(?<=:)\\d+(?=-)")),
+#                                end = as.numeric(str_extract(gen_enh$ID,"(?<=-)\\d+")))
+# 
+# #Gene ID conversion
+# table <- read.table("./data/GRCh38.fa.diego.bed")
+# table <- table %>% separate_wider_delim(V4, delim = ";", names = c("type", "ensembl_gene_id", "hgnc_symbol"))
+# gen_enh_names <- table[, c("ensembl_gene_id", "hgnc_symbol")]
+# gen_enh_names <- merge(gen_enh_names, gen_enh, by.x = "ensembl_gene_id", by.y = "genes")
+# 
+# # filtering for myosin genes
+# gen_enh_names_fil <- gen_enh_names[gen_enh_names$hgnc_symbol %in% c("MYH6", "MYH7"), ]
+# write.csv(gen_enh_names_fil, "./data/gen_enh_names_fil.csv", row.names = FALSE)
+
+gen_enh_names_fil <- read.csv("./data/gen_enh_names_fil.csv")
+#encode expression data
+encode_exp <- as.data.frame(fread("./data/merged_TPM.csv"))
+encode_exp_metadat <- read.csv("./data/RNAseq_metadat.csv")
+encode_exp_metadat$age_cat <- as.integer(factor(encode_exp_metadat$Age))
+encode_exp <- encode_exp[, c("hgnc_symbol", encode_exp_metadat$ID)]
+
+# filtering selected genes, and collapsing genes that are repeated
+encode_exp <- encode_exp[encode_exp$hgnc_symbol %in% gen_enh_names_fil$hgnc_symbol, ]
+encode_exp <- encode_exp %>% group_by(hgnc_symbol) %>% summarise_all(median, na.rm = TRUE)
+encode_exp <- as.data.frame(encode_exp)
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp <- encode_exp[, -1]
+
+#aggregating values in time points
+encode_exp <- rbind(agg = encode_exp_metadat$age_cat, encode_exp)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp %>% group_by(agg) %>% summarise_all(mean, na.rm = TRUE)
+encode_exp <- as.data.frame(t(encode_exp))
+encode_exp <- encode_exp[-1, ]
+encode_exp$genes <- rownames(encode_exp)
+
+#enhancer activity
+enhancers <- readRDS("./data/enhancers_extended_filtered_matrix_ENCODE.rds")
+meta.enh <- read.csv("./data/sample_metadata.csv")
+meta.enh_heart <- meta.enh[meta.enh$Tissue == "heart", ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age >= 30, ]
+meta.enh_heart <- meta.enh_heart[meta.enh_heart$Age <= 70, ]
+meta.enh_heart$age_cat <- as.integer(factor(meta.enh_heart$Age))
+
+enhancers <- enhancers %>%  unite("ranges", c(start:end), sep="-", remove=T) %>%
+  unite("enhancer", c(seqnames:ranges), sep=":", remove=T) %>%
+  dplyr::select(-width, -strand) %>% column_to_rownames("enhancer")
+enhancers_heart <- enhancers[, meta.enh_heart$sample]
+enhancers_heart_diff <- enhancers_heart[gen_enh_names_fil$ID, , drop = FALSE]
+enhancers_heart_diff <- rbind(agg = meta.enh_heart$age_cat, enhancers_heart_diff)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff %>% group_by(agg) %>%  summarise_all(median, na.rm = TRUE)
+enhancers_heart_diff <- as.data.frame(t(enhancers_heart_diff))
+enhancers_heart_diff <- enhancers_heart_diff[-1, ]
+enhancers_heart_diff$enhancers <- rownames(enhancers_heart_diff)
+
+#getting data in the same structure
+encode_exp <- gen_enh_names_fil[, c("hgnc_symbol", "ID")] %>% left_join(encode_exp, by = c("hgnc_symbol" = "genes"))
+encode_exp <- encode_exp %>% dplyr::select(-ID)
+encode_exp$hgnc_symbol <- make.unique(encode_exp$hgnc_symbol, sep = ".")
+rownames(encode_exp) <- encode_exp$hgnc_symbol
+encode_exp$hgnc_symbol <- NULL
+
+enhancers_heart_diff <- gen_enh_names_fil[, c("hgnc_symbol", "ID")] %>% left_join(enhancers_heart_diff, by = c("ID" = "enhancers"))
+enhancers_heart_diff <- enhancers_heart_diff %>% dplyr::select(-hgnc_symbol)
+enhancers_heart_diff$ID <- make.unique(enhancers_heart_diff$ID, sep = ".")
+rownames(enhancers_heart_diff) <- enhancers_heart_diff$ID
+enhancers_heart_diff$ID <- NULL
+
+#outlier removal
+remove <- -c(2,3,4,6,8,9,10)
+encode_exp_sub <- encode_exp[, remove]
+age <- unique(encode_exp_metadat$Age)[remove]
+
+# for plotting
+encode_exp_sub <- t(apply(encode_exp_sub, 1, function(x) {(x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)}))
+
+# combined data frame
+df <- data.frame(Age = rep(age, 2), 
+                 Expression = c(as.numeric(encode_exp_sub[1, ]), as.numeric(encode_exp_sub[23, ])), 
+                 Group = rep(c("MYH6", "MYH7"), each = 6))
+
+plt <- ggplot(df, aes(x = Age, y = Expression, color = Group)) +
+  # points
+  geom_point(size = 4) +
+  # loess regression line
+  geom_smooth(method = "loess", se = TRUE, linewidth = 1.5) +
+  scale_color_manual(
+    values = c("MYH6" = "#1E8E99", "MYH7" = "#993F00")) +
+  # customized continuous x-axis
+  scale_x_continuous(breaks = age, labels = age) +
+  labs(title = "Myosin genes with age", x = "Aging", y = "Expression (z-scores)") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5),
+  axis.text = element_text(color = "black"),
+  # panel.grid = element_blank(),
+  panel.border = element_blank(),
+  axis.line = element_line(color = "black"),
+  axis.ticks = element_line(color = "black"),
+  legend.title = element_blank())
+
+print(plt)
+
+#archiving
+write.csv(df, "./Data/5E.csv", row.names = TRUE)
+ggsave(filename = "./Figure/5E.png", plot = plt, width = 6, height = 3)
+
+#-------------------------------------------------------------------------------
+
+#analysis to predict expression based on enhancer activity
+to_train <- enhancers_heart_diff[unique(gen_enh_names_fil$ID), ]
+to_predict <- encode_exp[c("MYH6", "MYH7"), ]
+
+to_train_MYH6 <- as.data.frame(to_train[gen_enh_names_fil[gen_enh_names_fil$hgnc_symbol %in% "MYH6",]$ID, ])
+set.seed(123)
+cvfit_MYH6_xgb <- xgboost(data = t(as.matrix(to_train_MYH6)), label = as.numeric(to_predict["MYH6", ]), 
+                          nrounds = 100, objective = "reg:squarederror", verbose = 0, nthread = 1)
+importance_matrix_MYH6_xgb <- xgb.importance(feature_names = colnames(t(as.matrix(to_train_MYH6))), model = cvfit_MYH6_xgb)
+
+to_train_MYH7 <- as.data.frame(to_train[gen_enh_names_fil[gen_enh_names_fil$hgnc_symbol %in% "MYH7",]$ID, ])
+set.seed(123)
+cvfit_MYH7_xgb <- xgboost(data = t(as.matrix(to_train_MYH7)), label = as.numeric(to_predict["MYH7", ]), 
+                          nrounds = 100, objective = "reg:squarederror", verbose = 0, nthread = 1)
+importance_matrix_MYH7_xgb <- xgb.importance(feature_names = colnames(t(as.matrix(to_train_MYH7))), model = cvfit_MYH7_xgb)
+
+xgb.plot.importance(importance_matrix_MYH6_xgb, xlab = "Feature importance (Gain)")
+xgb.plot.importance(importance_matrix_MYH7_xgb, xlab = "Feature importance (Gain)")
+
+#archiving
+write.csv(xgb.plot.importance(importance_matrix_MYH6_xgb, plot = FALSE), "./Data/5F_1.csv", row.names = TRUE)
+png(file = "./Figure/5F_1.png", width = 6, height = 4, units = "in", res = 300)
+xgb.plot.importance(importance_matrix_MYH6_xgb, xlab = "Feature importance (Gain)")
+dev.off()
+
+#archiving
+write.csv(xgb.plot.importance(importance_matrix_MYH7_xgb, plot = FALSE), "./Data/5F_2.csv", row.names = TRUE)
+png(file = "./Figure/5F_2.png", width = 6, height = 4, units = "in", res = 300)
+xgb.plot.importance(importance_matrix_MYH7_xgb, xlab = "Feature importance (Gain)")
+dev.off()
+
+#-------------------------------------------------------------------------------
+
+#90% of gain explained
+MYH6 <- xgb.plot.importance(importance_matrix_MYH6_xgb, plot = FALSE)
+MYH6 <- MYH6[c(1:3), ]
+MYH7 <- xgb.plot.importance(importance_matrix_MYH7_xgb, plot = FALSE)
+MYH7 <- MYH7[c(1:4), ]
+
+to_save <- data.frame(cbind(ID = c(MYH6$Feature, MYH7$Feature), 
+                    Gene = c(rep("MYH6", nrow(MYH6)), rep("MYH7", nrow(MYH7)))))
+to_save <- to_save %>% mutate(chr = str_extract(to_save$ID, "^chr[^:]+"), start = as.numeric(str_extract(to_save$ID, "(?<=:)\\d+(?=-)")), 
+                                           end = as.numeric(str_extract(to_save$ID,"(?<=-)\\d+")))
+# write.table(to_save[, c("chr", "start", "end", "Gene", "ID")], "./data/myh_genes_enh.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+# write.csv(cbind(as.data.frame(rbind(MYH6 <- xgb.plot.importance(importance_matrix_MYH6_xgb, plot = FALSE), MYH6 <- xgb.plot.importance(importance_matrix_MYH7_xgb, plot = FALSE))), 
+#                 Gene=c(rep("MYH6", nrow(importance_matrix_MYH6_xgb)), rep("MYH7", nrow(importance_matrix_MYH7_xgb)))), 
+#           "./data/myh_genes_enh.csv", row.names = FALSE)
+
+#archiving
+write.table(to_save[, c("chr", "start", "end", "Gene", "ID")], "./Data/5G.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+```
+
+## Common set of enhancers contributing to PC1 top laoding of three most abundant tissue cohort
+
+- Plotting the overlap as Up set plot
+- Doing the gene connections from the ENCODE re2g annotations, following by enrichment analysis 
+- HOLY1.bed from (https://www.biorxiv.org/content/10.1101/2023.11.09.563812v1.full), merged all thresholded connections
+- For ID conversion GRCh38.fa.diego.bed from GRCh38_v106. 
+- HOLY1.bed, GRCh38.fa.diego.bed not provided for size reasons.
+
+```{r common-enhancers, fig.width=10, fig.height=6}
+
+# PC1 loading
+result_lung_enh <- read.csv("./data/Lung_top_DEE.csv")
+result_heart_enh <- read.csv("./data/Heart_top_DEE.csv")
+result_muscle_enh <- read.csv("./data/Muscle_top_DEE.csv")
+
+# all differential enhancers
+DEE <- read.csv("./data/Global_DE_volcano_without.csv")
+
+# Combine all sets into a list
+all_sets <- list(Heart_DEE = result_heart_enh$Feature, Lungs_DEE = result_lung_enh$Feature, Muscle_DEE = result_muscle_enh$Feature, All_DEE = DEE$X)
+
+# Convert the list into a binary matrix for Up Set plot
+binary_matrix <- fromList(all_sets)
+
+print(upset(binary_matrix, sets = names(all_sets), order.by = "freq", text.scale = 1.5))
+
+#archiving
+write.csv(binary_matrix, "./Data/Supp_21_1.csv")
+png("./Figure/Supp_21_1.png", width = 10, height = 6, units = "in", res = 300)
+print(upset(binary_matrix, sets = names(all_sets), order.by = "freq", text.scale = 1.5))
+dev.off()
+
+#-------------------------------------------------------------------------------
+
+# # Finding the common enhancers in the top tissues PC1 loadings 
+# common <- base::intersect(result_lung_enh$Feature, result_heart_enh$Feature)
+# common <- base::intersect(common, result_muscle_enh$Feature)
+
+# #-------------------------------------------------------------------------------
+# 
+# # writing regions for motif enrichment
+# DEE <- DEE[DEE$X %in% common, ]
+# 
+# common_DE_enhancers_up <- DEE[DEE$logFC > 0, ]
+# common_DE_enhancers_up <- do.call(rbind, strsplit(common_DE_enhancers_up$X, "[:-]")) |> as.data.frame(stringsAsFactors = FALSE)
+# common_DE_enhancers_down <- DEE[DEE$logFC < 0, ]
+# common_DE_enhancers_down <- do.call(rbind, strsplit(common_DE_enhancers_down$X, "[:-]")) |> as.data.frame(stringsAsFactors = FALSE)
+# 
+# common_DE_enhancers_up <- unique(bind_rows(mutate(common_DE_enhancers_up, strand = "+"), mutate(common_DE_enhancers_up, strand = "-")))
+# common_DE_enhancers_up[, 2:3] <- lapply(common_DE_enhancers_up[, 2:3], as.numeric)
+# common_DE_enhancers_down <- unique(bind_rows(mutate(common_DE_enhancers_down, strand = "+"), mutate(common_DE_enhancers_down, strand = "-")))
+# common_DE_enhancers_down[, 2:3] <- lapply(common_DE_enhancers_down[, 2:3], as.numeric)
+# 
+# # write.table(common_DE_enhancers_up, "./data/common_DEs_up.bed",
+# #             sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+# # write.table(common_DE_enhancers_down, "./data/common_DEs_down.bed",
+# #             sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+# 
+# #-------------------------------------------------------------------------------
+# 
+# # Looking for gene connections and then enrichment
+# common_bed <- do.call(rbind, strsplit(common, "[:-]")) |> as.data.frame(stringsAsFactors = FALSE)
+# common_bed$ID <- common
+# common_bed$width <- as.numeric(common_bed$V3) - as.numeric(common_bed$V2)
+# common_bed_gr <- GRanges(seqnames = common_bed$V1,
+#                          ranges = IRanges(start = as.numeric(common_bed$V2), end = as.numeric(common_bed$V3)), ID = common_bed$ID)
+# 
+# # write.table(common_bed[, c(1:3)], "./data/common_enh.bed", sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+# 
+# #encode re2g gene connections
+# encode_retg <- read.table("./data/HOLY1.bed")
+# encode_retg <- encode_retg %>% filter(grepl("heart", V6, ignore.case = TRUE) & grepl("lung", V6, ignore.case = TRUE) & grepl("muscle", V6, ignore.case = TRUE))
+# encode_retg_gr <- GRanges(seqnames = encode_retg$V1,
+#   ranges = IRanges(start = encode_retg$V2, end = encode_retg$V3),
+#   genes = encode_retg$V5)
+# 
+# #overlap analysis
+# overlaps <- findOverlaps(encode_retg_gr, common_bed_gr)
+# encode_enh_gr <- as.data.frame(encode_retg_gr[queryHits(overlaps)])
+# temp <- as.data.frame(common_bed_gr[subjectHits(overlaps)])
+# encode_enh_gr$ID <- temp$ID
+# encode_enh_gr <- unique(encode_enh_gr)
+# 
+# #Gene ID conversion
+# gen_enh <- encode_enh_gr[, c("genes", "ID")]
+# #keep only the first gen-enh connection (occurs because of overlap split of encode enhancer as two separate in out annotation)
+# gen_enh <- gen_enh[!duplicated(gen_enh$genes), ]
+# 
+# # ID conversion from the ensembl annotation
+# table <- read.table("./data/GRCh38.fa.diego.bed")
+# table <- table %>% separate_wider_delim(V4, delim = ";", names = c("type", "ensembl_gene_id", "hgnc_symbol"))
+# gen_enh_names <- table[, c("ensembl_gene_id", "hgnc_symbol")]
+# gen_enh_names <- merge(gen_enh_names, gen_enh, by.x = "ensembl_gene_id", by.y = "genes")
+# gen_enh_names$ENTREZID <- mapIds(org.Hs.eg.db, keys = gen_enh_names$hgnc_symbol, column = "ENTREZID", keytype = "SYMBOL", multiVals = "first")
+# 
+# write.csv(gen_enh_names, "./data/gen_enh_names_common.csv", row.names = FALSE)
+# 
+# #getting background genes as those which connect to all enhancers, but not common DE enhancers
+# enh_lin <- read.table("./data/filtered_pred_enh.bed")
+# enh_lin <- enh_lin %>%  mutate(ID = paste0(V1, ":", V2, "-", V3))
+# enh_lin <- enh_lin %>% filter(!ID %in% common)
+# bd_bed_gr <- GRanges(seqnames = enh_lin$V1,
+#                      ranges = IRanges(start = as.numeric(enh_lin$V2), end = as.numeric(enh_lin$V3)), ID = enh_lin$ID)
+# 
+# #overlap analysis
+# overlaps <- findOverlaps(encode_retg_gr, bd_bed_gr)
+# bg_encode_enh_gr <- as.data.frame(encode_retg_gr[queryHits(overlaps)])
+# temp <- as.data.frame(bd_bed_gr[subjectHits(overlaps)])
+# bg_encode_enh_gr$ID <- temp$ID
+# bg_encode_enh_gr <- unique(bg_encode_enh_gr)
+# 
+# #Gene ID conversion
+# bg_gen_enh <- bg_encode_enh_gr[, c(c("genes", "ID"))]
+# #keep only the first gen-enh connection (occurs because of overlap split of encode enhancer as two separate in out annotation)
+# bg_gen_enh <- bg_gen_enh[!duplicated(bg_gen_enh$genes), ]
+# 
+# bg_gen_enh_names <- table[, c("ensembl_gene_id", "hgnc_symbol")]
+# bg_gen_enh_names <- merge(bg_gen_enh_names, bg_gen_enh, by.x = "ensembl_gene_id", by.y = "genes")
+# bg_gen_enh_names$ENTREZID <- mapIds(org.Hs.eg.db, keys = bg_gen_enh_names$hgnc_symbol, column = "ENTREZID", keytype = "SYMBOL", multiVals = "first")
+# 
+# write.csv(bg_gen_enh_names, "./data/bg_gen_enh_names.csv", row.names = FALSE)
+
+bg_gen_enh_names <- read.csv("./data/bg_gen_enh_names.csv")
+gen_enh_names <- read.csv("./data/gen_enh_names_common.csv")
+
+ego <- enrichGO(gene = unique(as.character(gen_enh_names$ENTREZID)),
+                OrgDb         = org.Hs.eg.db,
+                keyType       = "ENTREZID",
+                ont           = "ALL",
+                pAdjustMethod = "BH",
+                qvalueCutoff  = 0.05,
+                universe = unique(as.character(bg_gen_enh_names$ENTREZID)),
+                readable = TRUE)
+cnetplot(ego, showCategory=20)
+
+#archiving
+write.csv(as.data.frame(ego), "./Data/Supp_21_3.csv")
+png(file = "./Figure/Supp_21_3.png", width = 6, height = 4, units = "in", res = 300)
+cnetplot(ego, showCategory=20)
+dev.off()
+
+```
+
+## Motif enrichments in activated and deactivated enhancers
+
+genome file: GRCh38.fa from GRCh38_v106
+
+```{bash homer-common-AEs, eval=FALSE}
+
+set -euo pipefail
+
+# Sort BED files
+sort -k1,1 -k2,2n ./data/common_DEs_up.bed   > ./data/sorted_common_DEs_up.bed
+sort -k1,1 -k2,2n ./data/common_DEs_down.bed > ./data/sorted_common_DEs_down.bed
+
+# Run HOMER motif search
+findMotifsGenome.pl ./data/sorted_common_DEs_up.bed hg38 ./data/HOMER/common_DEs/up/ -bg ./data/filtered_pred_enh.bed
+findMotifsGenome.pl ./data/sorted_common_DEs_down.bed hg38 ./data/HOMER/common_DEs/down/ -bg ./data/filtered_pred_enh.bed
+
+```
+
+## Analysis run session documentation 
+
+```{r package_versions}
+
+sessionInfo()
+
+```
