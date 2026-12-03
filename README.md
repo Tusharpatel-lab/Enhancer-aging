@@ -1,4 +1,4 @@
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.XXXXXXX.svg)](https://doi.org/10.5281/zenodo.XXXXXXX)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24784382.svg)](https://doi.org/10.5281/zenodo.24784382)
 
 # <Enhancer-aging>
 
@@ -30,7 +30,7 @@ This repository contains the code and workflow used for the analyses in the stud
 
 ```bash
 # download and unpack the data from Zenodo (~1 GB)
-wget https://zenodo.org/records/XXXXXXX/files/data.tar.gz
+wget https://zenodo.org/records/24784382/files/data.tar.gz
 tar -xzvf data.tar.gz          # creates ./data/
 ```
 
@@ -47,7 +47,7 @@ Tested with R v4.4.0 (see `sessionInfo()` at the end of `Script.html`).
 
 ## Notes
 
-* The processed data (`./data`, ~1 GB) is archived on Zenodo: https://doi.org/10.5281/zenodo.XXXXXXX
+* The processed data (`./data`, ~1 GB) is archived on Zenodo: https://doi.org/10.5281/zenodo.24784382
 
 ## Citation
 
