@@ -1,0 +1,17 @@
+Description: This repository contains bash/R scripts for processing (epi)genomic datasets: performing footprinting analysis via TOBIAS, generating merged bigwig/bed tracks for individual ChIP/ATAC-seq profiles, and producing genome-wide summarized profile plots. The overall workflow is designed utilizing the latest bashbone release (More: https://github.com/Hoffmann-Lab/bashbone) on HPC Linux systems.
+
+Directory Contents:
+
+    > ATACseq_footprinting_chromatin_clusters: Downsamples the raw BAMs, does size-selection, performs blacklisted region filter, then call peaks using macs2 (v2.2.9.1) on these processed BAMs. Then uses TOBIAS tool (v0.17.3) to generate bigwigs for single aged samples, followed by their merging and plotting for age groups using computeMatrix (v3.5.5) then plotProfile/plotHeatmap (v3.5.5). Input is processed BAMs from ENCODE latest pipeline, and other standard genomic files. 
+
+    > merge_bigwig_tracks.sh: Merges bigwigs for different histone mark ChIP-seq tracks from ENCODE using bigwigAverage (v3.5.5). 
+
+    > merge_TFchip_bed_EP300.sh: Merges bed regions for all EP300 ChIP-seq profiles from cistrome using bedtools (v2.30.0).  
+
+    > snATAC_analysis.sh: Process the snATAC-seq BAM files from ENCODE by removing the blacklisted regions, followed by peak calling using macs2 (v2.2.9.1). Followed by extension and merging of overlapping peaks. 
+
+    > packages_check.R: Check for all the packages needed to run Script.Rmd, and if any are missing, install them (from CRAN or Bioconductor as appropriate)
+    
+NOTE: 
+1) Tools versions as implied by bashbone, unless specified 
+2) Paths to reference genomes, indices, and software installations must be adjusted to your local environment.
