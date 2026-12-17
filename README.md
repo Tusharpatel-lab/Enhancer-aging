@@ -3,7 +3,7 @@
 # <Enhancer-aging>
 
 **Source code for the work "Age-associated enhancer dynamics and their impact on cardiac gene regulation"**
-🔗 [https://www.biorxiv.org/content/10.64898/2026.12.10.772221v1](https://doi.org/10.64898/2026.12.10.772221) 
+🔗 (https://doi.org/10.64898/2026.12.10.772221)
 
 ---
 
@@ -51,7 +51,7 @@ Tested with R v4.4.0 (see `sessionInfo()` at the end of `Script.html`).
 
 ## Citation
 
-If you use this code or data, please cite: [https://www.biorxiv.org/content/10.64898/2026.12.10.772221v1](https://doi.org/10.64898/2026.12.10.772221) 
+If you use this code or data, please cite: https://doi.org/10.64898/2026.12.10.772221
 
 ## License
 
